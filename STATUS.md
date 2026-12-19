@@ -55,7 +55,8 @@ and when; this file is the current picture and gets rewritten.
    the reference, 1.8–2.5× the p–v C kernel. The 3D `CScalarFDTD` now has the locally-reacting
    walls (T001), volume sources + pressure/velocity receivers (T002) and rigid obstacles (T003,
    `rigid_cells`), all bit-identical to `ScalarFDTD`. The CPML shell is in both C kernels (T004 2D,
-   T005 3D: `absorbing_boundary`, shell-only slabs, bit-identical). Still to do: adapter +
+   T005 3D: `absorbing_boundary`, shell-only slabs, bit-identical). Absorbing obstacles are in 3D
+   too (T011 `ScalarFDTD`, T012 `CScalarFDTD`: `obstacle_admittance`, bit-identical). Still to do: adapter +
    auto-selection in the app. Air relaxation has landed in both NumPy references (T006: divergence rebuilt from the
    two pressure levels, +1 array/process, equal to the p–v scheme with air to ~1e-14; not yet with
    the CPML shell or prescribed pressure sources, nor in C); the matched sponge does not port — the
@@ -123,4 +124,8 @@ obstacle in an absorbing room (`tests/test_c_backend_2d.py`). Not yet: the mask 
 kernels or a 3D mask. Absorbing masked surfaces exist in 2D scalar form (T008:
 `ScalarFDTD2D(obstacle_admittance=…)`, ξ per solid cell, folded into the wall `a` terms; equal to an
 outer wall of the same ξ to 1e-12; T009: `CScalarFDTD2D` takes the same keyword, merged in Python
-into its wall table, bit-identical in fp64); `AcousticFDTD2D` does not take it yet.
+into its wall table, bit-identical in fp64); `AcousticFDTD2D` does not take it yet. The same in 3D
+(T011/T012): `ScalarFDTD(obstacle_admittance=…)` sums ξ over the 6 solid neighbours, equals an outer
+wall of the same ξ to 1e-12 (with air absorption too), and `CScalarFDTD` takes it with no C change,
+bit-identical in fp64. Its rigid-mask setup now runs before `_setup_cpml`, which filters the merged
+table.

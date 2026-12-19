@@ -911,7 +911,9 @@ class CScalarFDTD:
     it is bit-identical to ``ScalarFDTD`` in fp64; the all-rigid room keeps a faster sweep that
     agrees to round-off. Rigid obstacles (``rigid_cells``) close every face touching a solid cell
     and zero the solid cells after each step, as the reference does; a mask with any solid cell
-    selects the exact sweep, so it is bit-identical too, all-rigid room included.
+    selects the exact sweep, so it is bit-identical too, all-rigid room included. Absorbing
+    obstacles (``obstacle_admittance``, xi per solid cell) are folded into the wall table exactly
+    as the reference folds them, so the C wall pass handles them with no code of its own.
 
     An open boundary (``absorbing_boundary``) is the reference's CFS-CPML shell, bit-identical in
     fp64: a p-v + CPML update on the shell cells overwriting the scalar update there, with the
@@ -933,6 +935,7 @@ class CScalarFDTD:
         walls: WallAdmittances | None = None,
         rigid_cells: np.ndarray | None = None,
         absorbing_boundary: AbsorbingBoundary | None = None,
+        obstacle_admittance: np.ndarray | None = None,
     ) -> None:
         if not 0.0 < courant <= 1.0:
             raise ValueError(f"courant must be in (0, 1], got {courant}")
@@ -968,15 +971,6 @@ class CScalarFDTD:
         self._wall_index = np.ascontiguousarray(indices, dtype=np.int64)
         self._wall_a = coefficient.astype(self.dtype)
 
-        self._cpml_region = np.zeros(0, dtype=np.int64)
-        self._cpml_units = (0, 0)
-        self._cpml_constants = (0.0, 0.0, 0.0)
-        self._cpml_profiles: list[np.ndarray] = []
-        self._cpml_fields: list[np.ndarray] = []
-        if absorbing_boundary is not None:
-            self._setup_cpml(absorbing_boundary)
-        self._wall_scratch = np.zeros(self._wall_index.size, dtype=self.dtype)
-
         # Rigid obstacles as the reference builds them: per axis, a face is open iff neither of its
         # cells is solid, as 0/1 in the working dtype the C Laplacian multiplies by. A mask with no
         # solid cell is no mask (multiplying by 1 changes nothing), which keeps the fast rigid sweep
@@ -985,12 +979,14 @@ class CScalarFDTD:
         self._open = [placeholder, placeholder, placeholder]
         self._p_keep = placeholder
         self._has_rigid = False
+        self._rigid: np.ndarray | None = None
         if rigid_cells is not None:
             rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
             if rigid.shape != grid.shape:
                 raise ValueError(
                     f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
                 )
+            self._rigid = rigid
             if rigid.any():
                 self._has_rigid = True
                 self._open = []
@@ -1001,6 +997,24 @@ class CScalarFDTD:
                         np.ascontiguousarray(~(rigid[lower] | rigid[upper]), dtype=self.dtype)
                     )
                 self._p_keep = np.ascontiguousarray(~rigid, dtype=self.dtype)
+
+        # Before _setup_cpml, which drops the shell's cells from the wall table: the obstacle faces
+        # joined there are dropped with them, as the reference drops them.
+        if obstacle_admittance is not None:
+            if rigid_cells is None:
+                raise ValueError(
+                    "obstacle_admittance needs rigid_cells: it is read only at solid cells"
+                )
+            self._merge_obstacle_admittance(obstacle_admittance)
+
+        self._cpml_region = np.zeros(0, dtype=np.int64)
+        self._cpml_units = (0, 0)
+        self._cpml_constants = (0.0, 0.0, 0.0)
+        self._cpml_profiles: list[np.ndarray] = []
+        self._cpml_fields: list[np.ndarray] = []
+        if absorbing_boundary is not None:
+            self._setup_cpml(absorbing_boundary)
+        self._wall_scratch = np.zeros(self._wall_index.size, dtype=self.dtype)
 
         # Cast as ScalarFDTD casts it; the velocity coefficient stays a Python float, as there.
         self._src_coef = self.dtype.type(medium.density * medium.sound_speed**2 * self.dt)
@@ -1028,6 +1042,48 @@ class CScalarFDTD:
     @property
     def time(self) -> float:
         return self.step_index * self.dt
+
+    def _merge_obstacle_admittance(self, obstacle_admittance: np.ndarray) -> None:
+        """Fold the absorbing obstacle faces into the wall table, as ``ScalarFDTD`` does.
+
+        Each fluid cell next to solid cells gets ``a = (c dt / 2 dx) * sum(xi)`` in float64, added
+        to its outer-wall coefficient if it has one; the table is cast to ``dtype`` only at the
+        end. Runs before ``_setup_cpml`` so the shell filter sees the merged table.
+        """
+        grid = self.grid
+        rigid = self._rigid
+        assert rigid is not None
+        xi = np.asarray(obstacle_admittance, dtype=np.float64)
+        if xi.shape != grid.shape:
+            raise ValueError(
+                f"obstacle_admittance shape {xi.shape} does not match the grid {grid.shape}"
+            )
+        solid_xi = xi[rigid]
+        if not np.all(np.isfinite(solid_xi)) or np.any(solid_xi < 0.0):
+            raise ValueError("obstacle_admittance must be finite and >= 0 at every solid cell")
+
+        # Fluid-cell values are masked out first and solid-solid faces land on solid cells, which
+        # are zeroed, so neither ever counts.
+        weight = np.where(rigid, xi, 0.0)
+        total = np.zeros(grid.shape)
+        for axis in range(3):
+            lower = tuple(slice(None, -1) if a == axis else slice(None) for a in range(3))
+            upper = tuple(slice(1, None) if a == axis else slice(None) for a in range(3))
+            total[lower] += weight[upper]
+            total[upper] += weight[lower]
+        total[rigid] = 0.0
+        flat = np.flatnonzero(total.reshape(-1) > 0.0)
+        if not flat.size:
+            return  # nothing absorbs: leave the wall arrays untouched
+
+        scale = self.medium.sound_speed * self.dt / (2.0 * grid.dx)
+        dense = np.zeros(total.size)
+        indices, wall_a = wall_update_coefficients(grid, self.medium, self.dt, self.walls)
+        dense[indices] = wall_a
+        dense[flat] += scale * total.reshape(-1)[flat]
+        merged = np.union1d(indices, flat)
+        self._wall_index = np.ascontiguousarray(merged, dtype=np.int64)
+        self._wall_a = dense[merged].astype(self.dtype)
 
     def _setup_cpml(self, boundary: AbsorbingBoundary) -> None:
         """The shell of ``ScalarFDTD._setup_cpml``, cut into one box per lined wall.

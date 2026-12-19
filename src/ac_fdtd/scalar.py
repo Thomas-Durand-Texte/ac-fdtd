@@ -74,6 +74,12 @@ class ScalarFDTD:
             and constants: one cell array per relaxation process, driven by a divergence rebuilt
             from the two pressure levels (see :meth:`_relaxed_update`), so no velocity grid. Not
             combinable with ``absorbing_boundary``: the CPML shell has no relaxation states.
+        obstacle_admittance: Normalised admittance xi of each solid cell, grid-shaped and read only
+            where ``rigid_cells`` is set (so it needs ``rigid_cells``). Each fluid cell next to
+            solids then reacts like an outer wall with ``a = (c dt / 2 dx) * sum(xi)`` over its
+            solid 6-neighbours, added to any outer-wall term it already has; solid cells stay at
+            p = 0. ``None`` or all zeros is the rigid mask, bit for bit. As
+            :class:`ac_fdtd.scalar2d.ScalarFDTD2D` does it, one more axis.
     """
 
     def __init__(
@@ -86,6 +92,7 @@ class ScalarFDTD:
         rigid_cells: np.ndarray | None = None,
         absorbing_boundary: AbsorbingBoundary | None = None,
         air_absorption: AirAbsorption | None = None,
+        obstacle_admittance: np.ndarray | None = None,
     ) -> None:
         if not 0.0 < courant <= 1.0:
             raise ValueError(f"courant must be in (0, 1], got {courant}")
@@ -123,6 +130,15 @@ class ScalarFDTD:
             self._rigid_cells = rigid
             for axis in _AXES:
                 self._open[axis] = (~(rigid[_lower(axis)] | rigid[_upper(axis)])).astype(self.dtype)
+
+        # Before _setup_cpml, which drops the shell's cells from the wall arrays: the obstacle
+        # faces joined there are dropped with them, as the outer walls' are.
+        if obstacle_admittance is not None:
+            if rigid_cells is None:
+                raise ValueError(
+                    "obstacle_admittance needs rigid_cells: it is read only at solid cells"
+                )
+            self._merge_obstacle_admittance(obstacle_admittance)
 
         self.absorbing_boundary = absorbing_boundary
         self._cpml = absorbing_boundary is not None
@@ -167,6 +183,49 @@ class ScalarFDTD:
         self._receivers: list[tuple[tuple[int, ...], list[float]]] = []
         self._velocity_receivers: list[list] = []
         self._prescribed_pressure: list[tuple[tuple[int, ...], int, np.ndarray]] = []
+
+    def _merge_obstacle_admittance(self, obstacle_admittance: np.ndarray) -> None:
+        """Fold the absorbing obstacle faces into the sparse wall arrays.
+
+        An exposed absorbing face is the outer wall's case seen from the fluid cell behind it, so
+        it joins ``_wall_indices`` / ``_wall_a``: the impedance-wall correction and the
+        air-absorption update then pick it up with no separate code path.
+        """
+        grid = self.grid
+        rigid = self._rigid_cells
+        assert rigid is not None
+        xi = np.asarray(obstacle_admittance, dtype=np.float64)
+        if xi.shape != grid.shape:
+            raise ValueError(
+                f"obstacle_admittance shape {xi.shape} does not match the grid {grid.shape}"
+            )
+        solid_xi = xi[rigid]
+        if not np.all(np.isfinite(solid_xi)) or np.any(solid_xi < 0.0):
+            raise ValueError("obstacle_admittance must be finite and >= 0 at every solid cell")
+
+        # Sum xi over each fluid cell's solid 6-neighbours; zero elsewhere, so a face between two
+        # solids (the sum lands on a solid) and fluid-cell values (masked out first) never count.
+        weight = np.where(rigid, xi, 0.0)
+        total = np.zeros(grid.shape)
+        for axis in _AXES:
+            total[_lower(axis)] += weight[_upper(axis)]
+            total[_upper(axis)] += weight[_lower(axis)]
+        total[rigid] = 0.0
+        flat = np.flatnonzero(total.reshape(-1) > 0.0)
+        if not flat.size:
+            return  # all rigid: leave the wall arrays untouched, so the run is bit-identical
+
+        # a = (c dt / 2 dx) * sum xi in float64, as wall_update_coefficients builds it. Cells also
+        # on an outer wall add to their existing (float64) wall term; the other wall cells keep
+        # exactly the coefficient they had, so nothing changes where no solid absorbs.
+        scale = self.medium.sound_speed * self.dt / (2.0 * grid.dx)
+        dense = np.zeros(total.size)
+        _, wall_a = wall_update_coefficients(grid, self.medium, self.dt, self.walls)
+        dense[self._wall_indices] = wall_a
+        dense[flat] += scale * total.reshape(-1)[flat]
+        indices = np.union1d(self._wall_indices, flat)
+        self._wall_indices = indices
+        self._wall_a = dense[indices].astype(self.dtype)
 
     def _setup_cpml(self, boundary: AbsorbingBoundary) -> None:
         grid = self.grid
