@@ -13,7 +13,7 @@ and when; this file is the current picture and gets rewritten.
 | Area | State |
 | --- | --- |
 | Scheme | Staggered pressure–velocity, 2nd order in space and time, Courant 1 by default; a 2D peer `AcousticFDTD2D` (Courant 1/√2) with the same walls, layer, air and exact energy identity |
-| Geometry | Rectangular rooms; a grid rounds each axis to whole cells and reports what it built. 2D also takes a **rigid-cell mask** (`AcousticFDTD2D(rigid_cells=…)`): lossless interior obstacles of any staircased shape |
+| Geometry | Rectangular rooms; a grid rounds each axis to whole cells and reports what it built. The NumPy p–v references (`AcousticFDTD`, `AcousticFDTD2D`) and the pressure-only schemes also take a **rigid-cell mask** (`rigid_cells=…`): lossless interior obstacles of any staircased shape |
 | Walls | Rigid, locally reacting real admittance, impedance-matched; from an absorption coefficient or directly |
 | Free field | Graded matched absorbing layer, any subset of the six faces |
 | Air | ISO 9613-1: classical + O₂ + N₂ relaxation, from temperature / humidity / pressure |
@@ -112,6 +112,14 @@ follow-ups: a **WASM build** (for the in-browser demo) and a **Torch/MPS** path 
 pressure and velocity, parity-tested against the reference — so a driven piston / pressure source
 (a shaped loudspeaker) runs on C; the hook is still pending on the 3D C kernel and on Torch. The
 reference leads; the compiled kernels mirror it.
+
+**Golden outputs.** `tests/golden/` pins what the four NumPy references produce, bit for bit on the
+platform that recorded them and to round-off elsewhere. A change that means to move the numbers
+records them again with `uv run python tests/golden/golden_cases.py`.
+
+**Rigid obstacles (3D p–v).** `AcousticFDTD(rigid_cells=…)` is the 2D mask below with one more axis:
+energy exact, equal to `ScalarFDTD` with the same mask to round-off. NumPy only: the 3D C and Torch
+p–v backends do not take it yet.
 
 **Rigid obstacles (2D).** `AcousticFDTD2D` takes `rigid_cells`, a boolean mask of solid cells. Each
 velocity face touching a solid is held at zero (`v·n = 0`) before the pressure update reads it, so

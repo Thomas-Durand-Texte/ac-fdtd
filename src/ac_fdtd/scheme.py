@@ -102,6 +102,12 @@ class AcousticFDTD:
         walls: Normalised admittance of each of the six walls. Default is rigid throughout.
         absorbing_layer: Graded matched layer lining the whole domain, for free-field runs.
             Combines with ``walls``, though there is rarely a reason to use both.
+        air_absorption: ISO 9613-1 atmospheric absorption, or ``None`` for lossless air.
+        rigid_cells: Boolean mask of grid shape marking solid interior cells (rigid obstacles).
+            ``None`` (default) is an empty domain. Every velocity face touching a solid cell is held
+            at zero (``v.n = 0``), so obstacles are lossless rigid reflectors of any shape and the
+            energy identity still holds; the geometry that produces the mask is the caller's job.
+            A source inside a solid, or a prescribed velocity on one of its faces, is silent.
     """
 
     def __init__(
@@ -113,6 +119,7 @@ class AcousticFDTD:
         walls: WallAdmittances | None = None,
         absorbing_layer: AbsorbingLayer | None = None,
         air_absorption: AirAbsorption | None = None,
+        rigid_cells: np.ndarray | None = None,
     ) -> None:
         if not 0.0 < courant <= 1.0:
             raise ValueError(f"courant must be in (0, 1], got {courant}")
@@ -217,6 +224,22 @@ class AcousticFDTD:
                         velocity_factors[component][axis].astype(self.dtype), axis
                     )
                 ]
+
+        # Rigid interior obstacles, as in AcousticFDTD2D: a face between a solid cell and any cell
+        # is zeroed before the pressure update reads it. That is the same as never updating it,
+        # which is how the domain's own walls are rigid, so an obstacle is lossless too. With all
+        # its faces at zero a solid cell has no divergence, so its pressure stays zero.
+        # The masks are bool, on the interior faces only: the wall planes are never updated.
+        self._rigid_cells: np.ndarray | None = None
+        self._open: list[np.ndarray] = []
+        if rigid_cells is not None:
+            rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
+            if rigid.shape != grid.shape:
+                raise ValueError(
+                    f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
+                )
+            self._rigid_cells = rigid
+            self._open = [~(rigid[_lower(axis)] | rigid[_upper(axis)]) for axis in _AXES]
 
     @property
     def vx(self) -> np.ndarray:
@@ -347,10 +370,15 @@ class AcousticFDTD:
         self._damp(self.velocity[1], self._velocity_damping[1])
         self._damp(self.velocity[2], self._velocity_damping[2])
         self._apply_prescribed_velocity()
+        if self._rigid_cells is not None:
+            self._apply_rigid_velocity()
         self._update_pressure()
         self._damp(self.p, self._pressure_damping)
         self._inject_sources()
         self._apply_prescribed_pressure()
+        if self._rigid_cells is not None:
+            # Only a source placed inside a solid can have put anything here.
+            self.p[self._rigid_cells] = 0.0
         self.step_index += 1
         for index, samples in self._receivers:
             samples.append(self.p[index])
@@ -359,6 +387,11 @@ class AcousticFDTD:
     def _damp(field: np.ndarray, slabs) -> None:
         for index, factor in slabs:
             field[index] *= factor
+
+    def _apply_rigid_velocity(self) -> None:
+        """Hold the velocity at zero on every face touching a solid cell (``v.n = 0``)."""
+        for axis in _AXES:
+            self.velocity[axis][_interior_faces(axis)] *= self._open[axis]
 
     def run(self, n_steps: int) -> None:
         for _ in range(n_steps):
