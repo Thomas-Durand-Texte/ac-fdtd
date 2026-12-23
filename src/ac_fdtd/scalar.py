@@ -29,6 +29,8 @@ from .boundaries import WallAdmittances, wall_update_coefficients
 from .cpml import AbsorbingBoundary, cpml_axis_profiles_3d
 from .grid import Grid, max_stable_time_step
 from .medium import AIR, Medium
+from .membrane import MembraneDriver, MembraneFaces, MembraneRecord, membrane_force
+from .scheme import AcousticFDTD
 
 __all__ = ["ScalarFDTD"]
 
@@ -131,6 +133,8 @@ class ScalarFDTD:
             for axis in _AXES:
                 self._open[axis] = (~(rigid[_lower(axis)] | rigid[_upper(axis)])).astype(self.dtype)
 
+        # Flat indices of the solids that absorb, kept so that add_membrane can refuse them.
+        self._absorbing_solids = np.empty(0, dtype=np.int64)
         # Before _setup_cpml, which drops the shell's cells from the wall arrays: the obstacle
         # faces joined there are dropped with them, as the outer walls' are.
         if obstacle_admittance is not None:
@@ -183,6 +187,13 @@ class ScalarFDTD:
         self._receivers: list[tuple[tuple[int, ...], list[float]]] = []
         self._velocity_receivers: list[list] = []
         self._prescribed_pressure: list[tuple[tuple[int, ...], int, np.ndarray]] = []
+        # Membranes, as AcousticFDTD holds them, and what the elimination adds to each: the one
+        # stored velocity u^{n-1/2}, and 1 + a of its front and of its back cells.
+        self._membranes: list[tuple[MembraneFaces, MembraneDriver, list[tuple]]] = []
+        self._membrane_velocity: list[np.floating] = []
+        self._membrane_divisors: list[tuple[np.ndarray, np.ndarray]] = []
+        # (axis, flat face index) -> membrane number, for the velocity receivers.
+        self._membrane_of_face: dict[tuple[int, int], int] = {}
 
     def _merge_obstacle_admittance(self, obstacle_admittance: np.ndarray) -> None:
         """Fold the absorbing obstacle faces into the sparse wall arrays.
@@ -202,6 +213,8 @@ class ScalarFDTD:
         solid_xi = xi[rigid]
         if not np.all(np.isfinite(solid_xi)) or np.any(solid_xi < 0.0):
             raise ValueError("obstacle_admittance must be finite and >= 0 at every solid cell")
+
+        self._absorbing_solids = np.flatnonzero(rigid & (xi > 0.0))
 
         # Sum xi over each fluid cell's solid 6-neighbours; zero elsewhere, so a face between two
         # solids (the sum lands on a solid) and fluid-cell values (masked out first) never count.
@@ -297,6 +310,7 @@ class ScalarFDTD:
 
         One running value per probe (``v^{n+1/2} = v^{n-1/2} - (dt/(rho dx))(p_here - p_lower)``),
         O(1) not a grid; half a step behind the pressure, exactly as the first-order probe is.
+        On a face of a membrane it reads the membrane's velocity, along ``+axis``.
         """
         index = self.grid.cell_index(point)
         self._velocity_receivers.append([index, axis, 0.0, []])
@@ -343,6 +357,55 @@ class ScalarFDTD:
         samples = np.asarray(signal, dtype=self.dtype)
         self._prescribed_pressure.append((self.grid.cell_index(point), start, samples))
 
+    def add_membrane(self, faces: MembraneFaces, driver: MembraneDriver) -> int:
+        """Let a plug of solid cells move as a rigid piston, and return its number.
+
+        Same arguments, semantics and refusals as :meth:`ac_fdtd.scheme.AcousticFDTD.add_membrane`,
+        above all this one: **the driver must have been built with** ``dt=solver.dt``. The time step
+        is not sent along with the force, and a driver without a ``dt`` attribute cannot be checked.
+
+        The membrane starts at rest, so an initial state must have no velocity on its faces.
+
+        Raises:
+            ValueError: Also with ``air_absorption``, whose update rebuilds the divergence from the
+                pressure levels as if no face were driven; if the membrane touches the absorbing
+                shell, which has its own update; or if its solid cells have an
+                ``obstacle_admittance``, since the absorption would act on the air and leave no
+                force on the driver.
+        """
+        if self.air_absorption is not None:
+            raise ValueError("a membrane cannot be combined with air_absorption here")
+        if faces.shape == self.grid.shape:  # another shape is refused below
+            stride = math.prod(self.grid.shape[faces.axis + 1 :]) * faces.normal_sign
+            fluid = np.concatenate([faces.front, faces.back])
+            plug = np.concatenate([faces.front - stride, faces.back + stride])
+            if self._cpml and self._shell.reshape(-1)[np.concatenate([fluid, plug])].any():
+                raise ValueError("a membrane bordering the absorbing shell is not supported")
+            if np.intersect1d(plug, self._absorbing_solids).size:
+                raise ValueError("the cells of a membrane must have a zero obstacle_admittance")
+        # The checks and the bookkeeping are the first-order scheme's own code, run on this object:
+        # it has the same grid, medium, dt, mask and membrane list, and one copy cannot drift.
+        number = AcousticFDTD.add_membrane(self, faces, driver)
+
+        self._membrane_velocity.append(self.dtype.type(0.0))
+        self._membrane_divisors.append(
+            (1.0 + self._wall_coefficients(faces.front), 1.0 + self._wall_coefficients(faces.back))
+        )
+        for face in faces.faces:
+            self._membrane_of_face[faces.axis, int(face)] = number
+        return number
+
+    def recorded_membrane(self, membrane: int) -> MembraneRecord:
+        """Force, velocity and driver channels of a membrane, one sample per step."""
+        return AcousticFDTD.recorded_membrane(self, membrane)
+
+    def _wall_coefficients(self, cells: np.ndarray) -> np.ndarray:
+        """The wall coefficient ``a`` of some cells, given by flat index: zero off the walls."""
+        a = np.zeros(cells.size, dtype=self.dtype)
+        _, here, there = np.intersect1d(cells, self._wall_indices, return_indices=True)
+        a[here] = self._wall_a[there]
+        return a
+
     def add_pressure_receiver(self, point: tuple[float, float, float]) -> int:
         self._receivers.append((self.grid.cell_index(point), []))
         return len(self._receivers) - 1
@@ -376,6 +439,31 @@ class ScalarFDTD:
         flat_new[idx] = (
             2.0 * flat_p[idx] - (1.0 - a) * flat_old[idx] + self._lambda_squared * flat_lap[idx]
         ) / (1.0 + a)
+
+    def _move_membranes(self, p: np.ndarray, p_new: np.ndarray) -> None:
+        """Fold the ``u^{n+1/2}`` each driver answers to ``p^n`` into ``p_new``.
+
+        A face against a solid is closed in the Laplacian, so the three-level update carries its
+        velocity over unchanged: ``p^n - p^{n-1}`` already holds the flow of ``u^{n-1/2}``. What is
+        missing is the change of velocity alone, ``K (u^{n+1/2} - u^{n-1/2})`` with
+        ``K = rho c^2 dt / dx``: a gain for the front cells, a loss for the back ones, whichever way
+        the front looks. The solid side gets nothing. A locally reacting cell solves
+        ``(1 + a) p^{n+1} = ...``, hence the division. This is the driven wall line of
+        :meth:`ac_fdtd.scalar2d.ScalarFDTD2D._update_velocity_faces`.
+        """
+        flat_new = p_new.reshape(-1)
+        for number, (faces, driver, samples) in enumerate(self._membranes):
+            force = membrane_force(p.reshape(-1), faces)
+            velocity = float(driver.step(force))
+            # In the working precision, as the first-order scheme's velocity array would hold it.
+            new = self.dtype.type(velocity)
+            amount = self._pressure_coefficient * (new - self._membrane_velocity[number])
+            self._membrane_velocity[number] = new
+            front, back = self._membrane_divisors[number]
+            flat_new[faces.front] += amount / front
+            flat_new[faces.back] -= amount / back
+            record = getattr(driver, "record", None)
+            samples.append((force, velocity, dict(record()) if record is not None else {}))
 
     def _apply_cpml(self, p: np.ndarray, p_new: np.ndarray) -> None:
         inverse_dx = self._inverse_dx
@@ -415,6 +503,7 @@ class ScalarFDTD:
         else:
             p_new = 2.0 * p - self.p_old + self._lambda_squared * lap
             self._apply_impedance_walls(p_new, p, lap)
+            self._move_membranes(p, p_new)
             if self._cpml:
                 self._apply_cpml(p, p_new)
             self._inject_sources(p_new)
@@ -518,6 +607,13 @@ class ScalarFDTD:
         coefficient = self.dt / (self.medium.density * self.grid.dx)
         for record in self._velocity_receivers:
             index, axis, running, samples = record
+            if self._membrane_of_face:
+                face = int(np.ravel_multi_index(index, self.grid.velocity_shape(axis)))
+                number = self._membrane_of_face.get((axis, face))
+                if number is not None:
+                    sign = self._membranes[number][0].normal_sign
+                    samples.append(sign * self._membrane_velocity[number])
+                    continue
             samples.append(running)
             if index[axis] > 0:
                 lower = list(index)

@@ -17,7 +17,7 @@ and when; this file is the current picture and gets rewritten.
 | Walls | Rigid, locally reacting real admittance, impedance-matched; from an absorption coefficient or directly |
 | Free field | Graded matched absorbing layer, any subset of the six faces |
 | Air | ISO 9613-1: classical + O₂ + N₂ relaxation, from temperature / humidity / pressure |
-| Membrane | A rigid piston through a wall of the 3D p–v reference, prescribed or coupled to a driver model (`add_membrane`); the driver must be built with `dt=solver.dt` |
+| Membrane | A rigid piston through a wall of either 3D NumPy reference (p–v, pressure-only), prescribed or coupled to a driver model (`add_membrane`); the driver must be built with `dt=solver.dt` |
 | Sources | Band-limited impulse, Gaussian pulse, soft volume source, deconvolution; prescribed (hard) pressure/velocity sources with a time window (`add_prescribed_source`, reference backend) |
 | Receivers | Pressure probes on all backends; velocity probes on the reference |
 | Analysis | Schroeder decay, TR20/TR30, EDT, C50, octave bands, Sabine/Eyring, Schroeder frequency |
@@ -122,11 +122,11 @@ records them again with `uv run python tests/golden/golden_cases.py`.
 energy exact, equal to `ScalarFDTD` with the same mask to round-off. NumPy only: the 3D C and Torch
 p–v backends do not take it yet.
 
-**Membrane (3D p–v).** `AcousticFDTD.add_membrane(faces, driver)` moves a plug of solid cells as one
+**Membrane (3D).** `add_membrane(faces, driver)`, on `AcousticFDTD` and `ScalarFDTD`, moves a plug of solid cells as one
 rigid piston (`membrane.py`). Each step the driver gets the air force and returns the velocity:
 
 ```python
-solver = AcousticFDTD(grid, rigid_cells=rigid)
+solver = ScalarFDTD(grid, rigid_cells=rigid)  # or AcousticFDTD
 faces = membrane_faces(rigid, plug, axis=0, normal_sign=1, dx=grid.dx)
 driver = MassSpringDamper(mass, stiffness, resistance, dt=solver.dt)  # always the solver's dt
 number = solver.add_membrane(faces, driver)
@@ -143,7 +143,12 @@ solver.recorded_membrane(number).velocity
   conserve the total to 1e-11 over 10⁴ steps. A damper takes exactly `dt·R·ū²` per step.
 - Stability: `M ≥ ρ·dx·Sd`, the mass of one layer of air cells, is enough at any Courant number, and
   less is refused. Measured blow-up is lower, between 0.2 and 0.4 of it for membranes 1 to 5 cells wide.
-- NumPy p–v only. The force always comes from both sides, so a driver that models its own rear box
+- `ScalarFDTD` keeps one velocity per membrane and folds its change into the cells on both sides. It
+  equals `AcousticFDTD` to 1e-10 of the peak (`tests/test_scalar_membrane.py`; the operation order
+  differs, so not to the bit). It works in an open field (CPML), as long as the membrane does not
+  touch the absorbing shell. Refused there: air absorption, and an `obstacle_admittance` on the
+  membrane's own cells.
+- NumPy only, no C or Torch yet. The force always comes from both sides, so a driver that models its own rear box
   must not be used: mesh the box.
 
 **Rigid obstacles (2D).** `AcousticFDTD2D` takes `rigid_cells`, a boolean mask of solid cells. Each
