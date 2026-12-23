@@ -123,6 +123,10 @@ cases, when solid cells inside the CPML shell became rigid (they acted as a p = 
 energy exact, equal to `ScalarFDTD` with the same mask to round-off. NumPy only: the 3D C and Torch
 p–v backends do not take it yet.
 
+**Memory of a mask.** The masks built from `rigid_cells` take one byte per face or cell in every
+backend: about 3 bytes per cell in the 3D NumPy schemes and 4 in the C scalar kernel (32 before, in
+fp64). They are still multiplied and not tested, so the results are the same to the bit.
+
 **Membrane (3D).** `add_membrane(faces, driver)`, on `AcousticFDTD` and `ScalarFDTD`, moves a plug of solid cells as one
 rigid piston (`membrane.py`). Each step the driver gets the air force and returns the velocity:
 

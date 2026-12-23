@@ -54,6 +54,9 @@ __all__ = [
 
 _SOURCE = Path(__file__).resolve().parent / "c" / "acfdtd.c"
 _MAX_RELAXATION = 4
+# The 0/1 masks of the solids: one byte per face or cell whatever the field's precision. A mask per
+# axis in fp64 would take more memory than the two pressure levels of the scalar scheme.
+_MASK_POINTER = ctypes.POINTER(ctypes.c_uint8)
 
 _BASE_FLAGS = ["-O3", "-fno-fast-math", "-ffp-contract=off", "-shared", "-fPIC", "-pthread"]
 
@@ -217,9 +220,9 @@ def _structure_2d(dtype: np.dtype) -> type[ctypes.Structure]:
             ("source_signal", pointer),
             ("receiver_index", index_pointer),
             ("recording", pointer),
-            ("vx_open", pointer),
-            ("vy_open", pointer),
-            ("p_keep", pointer),
+            ("vx_open", _MASK_POINTER),
+            ("vy_open", _MASK_POINTER),
+            ("p_keep", _MASK_POINTER),
             ("has_rigid", ctypes.c_int32),
             ("n_pres_pressure", ctypes.c_int64),
             ("n_pres_velocity", ctypes.c_int64),
@@ -266,10 +269,10 @@ def _scalar_structure(dtype: np.dtype) -> type[ctypes.Structure]:
             ("velocity_cell", ctypes.POINTER(ctypes.c_int64)),
             ("velocity_lower", ctypes.POINTER(ctypes.c_int64)),
             ("velocity_difference", ctypes.POINTER(real)),
-            ("x_open", ctypes.POINTER(real)),
-            ("y_open", ctypes.POINTER(real)),
-            ("z_open", ctypes.POINTER(real)),
-            ("p_keep", ctypes.POINTER(real)),
+            ("x_open", _MASK_POINTER),
+            ("y_open", _MASK_POINTER),
+            ("z_open", _MASK_POINTER),
+            ("p_keep", _MASK_POINTER),
             ("has_rigid", ctypes.c_int32),
             ("n_cpml_regions", ctypes.c_int64),
             ("cpml_region", ctypes.POINTER(ctypes.c_int64)),
@@ -319,9 +322,9 @@ def _scalar_structure_2d(dtype: np.dtype) -> type[ctypes.Structure]:
             ("pres_coef", real),
             ("current", pointer),
             ("previous", pointer),
-            ("x_open", pointer),
-            ("y_open", pointer),
-            ("p_keep", pointer),
+            ("x_open", _MASK_POINTER),
+            ("y_open", _MASK_POINTER),
+            ("p_keep", _MASK_POINTER),
             ("has_rigid", ctypes.c_int32),
             ("wall_index", index_pointer),
             ("wall_a", pointer),
@@ -690,22 +693,22 @@ class CAcousticFDTD2D:
         # single-element placeholders below only exist to keep the struct pointers valid.
         self._has_rigid = rigid_cells is not None
         if rigid_cells is None:
-            self._vx_open = np.ones(1, dtype=self.dtype)
-            self._vy_open = np.ones(1, dtype=self.dtype)
-            self._p_keep = np.ones(1, dtype=self.dtype)
+            self._vx_open = np.ones(1, dtype=np.uint8)
+            self._vy_open = np.ones(1, dtype=np.uint8)
+            self._p_keep = np.ones(1, dtype=np.uint8)
         else:
             rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
             if rigid.shape != grid.shape:
                 raise ValueError(
                     f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
                 )
-            vx_open = np.ones(grid.velocity_shape(0), dtype=self.dtype)
+            vx_open = np.ones(grid.velocity_shape(0), dtype=np.uint8)
             vx_open[1:-1, :] = ~(rigid[:-1, :] | rigid[1:, :])
-            vy_open = np.ones(grid.velocity_shape(1), dtype=self.dtype)
+            vy_open = np.ones(grid.velocity_shape(1), dtype=np.uint8)
             vy_open[:, 1:-1] = ~(rigid[:, :-1] | rigid[:, 1:])
             self._vx_open = np.ascontiguousarray(vx_open.reshape(-1))
             self._vy_open = np.ascontiguousarray(vy_open.reshape(-1))
-            self._p_keep = np.ascontiguousarray((~rigid).astype(self.dtype).reshape(-1))
+            self._p_keep = np.ascontiguousarray((~rigid).astype(np.uint8).reshape(-1))
 
         # Prescribed (hard) sources, the counterpart of the reference scheme's prescribed sources.
         # (flat index, start, signal) for pressure, and (axis, flat index, start, signal) for
@@ -850,9 +853,9 @@ class CAcousticFDTD2D:
             source_signal=self._pointer(self._source_signal),
             receiver_index=self._indices(self._receiver_index),
             recording=self._pointer(recording),
-            vx_open=self._pointer(self._vx_open),
-            vy_open=self._pointer(self._vy_open),
-            p_keep=self._pointer(self._p_keep),
+            vx_open=self._vx_open.ctypes.data_as(_MASK_POINTER),
+            vy_open=self._vy_open.ctypes.data_as(_MASK_POINTER),
+            p_keep=self._p_keep.ctypes.data_as(_MASK_POINTER),
             has_rigid=int(self._has_rigid),
             n_pres_pressure=len(self._pressure_sources),
             n_pres_velocity=len(self._velocity_sources),
@@ -975,7 +978,7 @@ class CScalarFDTD:
         # cells is solid, as 0/1 in the working dtype the C Laplacian multiplies by. A mask with no
         # solid cell is no mask (multiplying by 1 changes nothing), which keeps the fast rigid sweep
         # for it; the one-element placeholders only keep the struct pointers valid.
-        placeholder = np.ones(1, dtype=self.dtype)
+        placeholder = np.ones(1, dtype=np.uint8)
         self._open = [placeholder, placeholder, placeholder]
         self._p_keep = placeholder
         self._has_rigid = False
@@ -994,9 +997,9 @@ class CScalarFDTD:
                     lower = tuple(slice(None, -1) if a == axis else slice(None) for a in range(3))
                     upper = tuple(slice(1, None) if a == axis else slice(None) for a in range(3))
                     self._open.append(
-                        np.ascontiguousarray(~(rigid[lower] | rigid[upper]), dtype=self.dtype)
+                        np.ascontiguousarray(~(rigid[lower] | rigid[upper]), dtype=np.uint8)
                     )
-                self._p_keep = np.ascontiguousarray(~rigid, dtype=self.dtype)
+                self._p_keep = np.ascontiguousarray(~rigid, dtype=np.uint8)
 
         # Before _setup_cpml, which drops the shell's cells from the wall table: the obstacle faces
         # joined there are dropped with them, as the reference drops them.
@@ -1284,10 +1287,10 @@ class CScalarFDTD:
             velocity_cell=velocity_cell.ctypes.data_as(index_pointer),
             velocity_lower=velocity_lower.ctypes.data_as(index_pointer),
             velocity_difference=velocity_difference.ctypes.data_as(real_pointer),
-            x_open=self._open[0].ctypes.data_as(real_pointer),
-            y_open=self._open[1].ctypes.data_as(real_pointer),
-            z_open=self._open[2].ctypes.data_as(real_pointer),
-            p_keep=self._p_keep.ctypes.data_as(real_pointer),
+            x_open=self._open[0].ctypes.data_as(_MASK_POINTER),
+            y_open=self._open[1].ctypes.data_as(_MASK_POINTER),
+            z_open=self._open[2].ctypes.data_as(_MASK_POINTER),
+            p_keep=self._p_keep.ctypes.data_as(_MASK_POINTER),
             has_rigid=int(self._has_rigid),
             n_cpml_regions=self._cpml_region.size // _CPML_COLUMNS_3D,
             cpml_region=self._cpml_region.ctypes.data_as(index_pointer),
@@ -1401,9 +1404,9 @@ class CScalarFDTD2D:
         self._has_rigid = rigid_cells is not None
         self._rigid: np.ndarray | None = None
         if rigid_cells is None:
-            self._x_open = np.ones(1, dtype=self.dtype)
-            self._y_open = np.ones(1, dtype=self.dtype)
-            self._p_keep = np.ones(1, dtype=self.dtype)
+            self._x_open = np.ones(1, dtype=np.uint8)
+            self._y_open = np.ones(1, dtype=np.uint8)
+            self._p_keep = np.ones(1, dtype=np.uint8)
         else:
             rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
             if rigid.shape != grid.shape:
@@ -1412,12 +1415,12 @@ class CScalarFDTD2D:
                 )
             self._rigid = rigid
             self._x_open = np.ascontiguousarray(
-                (~(rigid[:-1, :] | rigid[1:, :])).astype(self.dtype).reshape(-1)
+                (~(rigid[:-1, :] | rigid[1:, :])).astype(np.uint8).reshape(-1)
             )
             self._y_open = np.ascontiguousarray(
-                (~(rigid[:, :-1] | rigid[:, 1:])).astype(self.dtype).reshape(-1)
+                (~(rigid[:, :-1] | rigid[:, 1:])).astype(np.uint8).reshape(-1)
             )
-            self._p_keep = np.ascontiguousarray((~rigid).astype(self.dtype).reshape(-1))
+            self._p_keep = np.ascontiguousarray((~rigid).astype(np.uint8).reshape(-1))
 
         if obstacle_admittance is not None:
             if rigid_cells is None:
@@ -1763,9 +1766,9 @@ class CScalarFDTD2D:
             pres_coef=self.dtype.type(self._pres_coef),
             current=self.p.ctypes.data_as(ctypes.POINTER(real)),
             previous=self.previous.ctypes.data_as(ctypes.POINTER(real)),
-            x_open=self._x_open.ctypes.data_as(ctypes.POINTER(real)),
-            y_open=self._y_open.ctypes.data_as(ctypes.POINTER(real)),
-            p_keep=self._p_keep.ctypes.data_as(ctypes.POINTER(real)),
+            x_open=self._x_open.ctypes.data_as(_MASK_POINTER),
+            y_open=self._y_open.ctypes.data_as(_MASK_POINTER),
+            p_keep=self._p_keep.ctypes.data_as(_MASK_POINTER),
             has_rigid=int(self._has_rigid),
             wall_index=self._wall_index.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
             wall_a=self._wall_a.ctypes.data_as(ctypes.POINTER(real)),

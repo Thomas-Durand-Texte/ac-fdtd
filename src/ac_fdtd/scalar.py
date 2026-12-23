@@ -131,7 +131,7 @@ class ScalarFDTD:
                 )
             self._rigid_cells = rigid
             for axis in _AXES:
-                self._open[axis] = (~(rigid[_lower(axis)] | rigid[_upper(axis)])).astype(self.dtype)
+                self._open[axis] = ~(rigid[_lower(axis)] | rigid[_upper(axis)])
 
         # Flat indices of the solids that absorb, kept so that add_membrane can refuse them.
         self._absorbing_solids = np.empty(0, dtype=np.int64)

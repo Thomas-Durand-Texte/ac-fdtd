@@ -189,9 +189,9 @@ class AcousticFDTD2D:
                     f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
                 )
             self._rigid_cells = rigid
-            self._vx_open = np.ones(grid.velocity_shape(0), dtype=self.dtype)
+            self._vx_open = np.ones(grid.velocity_shape(0), dtype=bool)
             self._vx_open[1:-1, :] = ~(rigid[:-1, :] | rigid[1:, :])
-            self._vy_open = np.ones(grid.velocity_shape(1), dtype=self.dtype)
+            self._vy_open = np.ones(grid.velocity_shape(1), dtype=bool)
             self._vy_open[:, 1:-1] = ~(rigid[:, :-1] | rigid[:, 1:])
 
     @property

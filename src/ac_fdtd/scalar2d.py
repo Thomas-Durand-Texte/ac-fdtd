@@ -171,7 +171,7 @@ class ScalarFDTD2D:
         self._wall_indices = indices
         self._wall_a = coefficient.astype(self.dtype)
 
-        # Rigid obstacles: open-face masks (1.0 where a face is open, 0.0 where it touches a solid),
+        # Rigid obstacles: open-face masks (True where a face is open, one byte each),
         # mirroring AcousticFDTD2D's held-at-zero velocity faces. Built on the x- and y-faces that
         # lie *between* cells; the domain's own walls are handled by the Neumann Laplacian.
         self._rigid_cells: np.ndarray | None = None
@@ -184,8 +184,8 @@ class ScalarFDTD2D:
                     f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
                 )
             self._rigid_cells = rigid
-            self._x_open = (~(rigid[:-1, :] | rigid[1:, :])).astype(self.dtype)
-            self._y_open = (~(rigid[:, :-1] | rigid[:, 1:])).astype(self.dtype)
+            self._x_open = ~(rigid[:-1, :] | rigid[1:, :])
+            self._y_open = ~(rigid[:, :-1] | rigid[:, 1:])
 
         if obstacle_admittance is not None:
             if self._rigid_cells is None:

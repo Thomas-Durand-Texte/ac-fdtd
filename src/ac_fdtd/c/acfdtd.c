@@ -265,10 +265,10 @@ typedef struct {
      * fast one has no per-face factor. x_open is (nx-1)*ny*nz, y_open nx*(ny-1)*nz, z_open
      * nx*ny*(nz-1), each C-ordered; p_keep is nx*ny*nz, 0 on solid cells. When has_rigid is 0
      * these are placeholders and are never read. */
-    const REAL *x_open;
-    const REAL *y_open;
-    const REAL *z_open;
-    const REAL *p_keep;
+    const uint8_t *x_open;
+    const uint8_t *y_open;
+    const uint8_t *z_open;
+    const uint8_t *p_keep;
     int32_t has_rigid;
 
     /* The CFS-CPML shell, as ac_fdtd.scalar.ScalarFDTD._apply_cpml computes it; n_cpml_regions is
@@ -374,7 +374,9 @@ static void scalar_sweep(const acfdtd_scalar *s, int32_t i_start, int32_t i_end)
  * neumann_laplacian, which reproduces that order exactly: per axis in x, y, z order,
  * `+= (upper - here)` if an upper neighbour exists, then `-= (here - lower)` if a lower one does.
  * With obstacles each difference is multiplied by its face's open factor first, as the reference
- * multiplies its flux (`open * d` and `d * open` are the same product, and 0 or 1 is exact). */
+ * multiplies its flux (`open * d` and `d * open` are the same product, and 0 or 1 is exact). The
+ * masks are bytes, cast to REAL and still multiplied: a test instead of the product would skip
+ * adding a zero, whose sign can reach the result. */
 static inline REAL neumann_laplacian(const acfdtd_scalar *s, const REAL *cur, int32_t i, int32_t j,
                                      int32_t k) {
     const int32_t ny = s->ny, nz = s->nz;
@@ -395,12 +397,12 @@ static inline REAL neumann_laplacian(const acfdtd_scalar *s, const REAL *cur, in
         const int64_t fx = (int64_t)i * stride_x + (int64_t)j * nz + k;
         const int64_t fy = ((int64_t)i * (ny - 1) + j) * nz + k;
         const int64_t fz = ((int64_t)i * ny + j) * (nz - 1) + k;
-        if (i < s->nx - 1) lap += s->x_open[fx] * (cur[stride_x] - here);
-        if (i > 0) lap -= s->x_open[fx - stride_x] * (here - cur[-stride_x]);
-        if (j < ny - 1) lap += s->y_open[fy] * (cur[stride_y] - here);
-        if (j > 0) lap -= s->y_open[fy - nz] * (here - cur[-stride_y]);
-        if (k < nz - 1) lap += s->z_open[fz] * (cur[1] - here);
-        if (k > 0) lap -= s->z_open[fz - 1] * (here - cur[-1]);
+        if (i < s->nx - 1) lap += (REAL)s->x_open[fx] * (cur[stride_x] - here);
+        if (i > 0) lap -= (REAL)s->x_open[fx - stride_x] * (here - cur[-stride_x]);
+        if (j < ny - 1) lap += (REAL)s->y_open[fy] * (cur[stride_y] - here);
+        if (j > 0) lap -= (REAL)s->y_open[fy - nz] * (here - cur[-stride_y]);
+        if (k < nz - 1) lap += (REAL)s->z_open[fz] * (cur[1] - here);
+        if (k > 0) lap -= (REAL)s->z_open[fz - 1] * (here - cur[-1]);
     }
     return lap;
 }
@@ -496,7 +498,7 @@ static void cpml_velocity_3d(const acfdtd_scalar *s, int32_t start, int32_t end)
                     const int64_t f = cj * nk + ck;
                     const int64_t here = fi * stride_x + (j0 + cj) * nz + k0 + ck;
                     REAL g = (cur[here] - cur[here - stride_x]) * inverse_dx;
-                    if (s->has_rigid) g *= s->x_open[here - stride_x];
+                    if (s->has_rigid) g *= (REAL)s->x_open[here - stride_x];
                     psi[f] = b * psi[f] + a * g;
                     v[f] = v[f] - cv * (g / kappa + psi[f]);
                 }
@@ -515,7 +517,7 @@ static void cpml_velocity_3d(const acfdtd_scalar *s, int32_t start, int32_t end)
                     const int64_t f = cj * nk + ck;
                     const int64_t here = i * stride_x + fj * nz + k0 + ck;
                     REAL g = (cur[here] - cur[here - nz]) * inverse_dx;
-                    if (s->has_rigid) g *= s->y_open[i * (ny - 1) * nz + (fj - 1) * nz + k0 + ck];
+                    if (s->has_rigid) g *= (REAL)s->y_open[i * (ny - 1) * nz + (fj - 1) * nz + k0 + ck];
                     psi[f] = b * psi[f] + a * g;
                     v[f] = v[f] - cv * (g / kappa + psi[f]);
                 }
@@ -530,7 +532,7 @@ static void cpml_velocity_3d(const acfdtd_scalar *s, int32_t start, int32_t end)
                     const int64_t f = cj * (nk + 1) + ck;
                     const int64_t here = i * stride_x + (j0 + cj) * nz + fk;
                     REAL g = (cur[here] - cur[here - 1]) * inverse_dx;
-                    if (s->has_rigid) g *= s->z_open[(i * ny + j0 + cj) * (nz - 1) + fk - 1];
+                    if (s->has_rigid) g *= (REAL)s->z_open[(i * ny + j0 + cj) * (nz - 1) + fk - 1];
                     psi[f] = s->bz_v[fk] * psi[f] + s->az_v[fk] * g;
                     v[f] = v[f] - cv * (g / s->kz_v[fk] + psi[f]);
                 }
@@ -921,9 +923,9 @@ typedef struct {
      * pressure is held at zero. The two masks carry that as 0/1 factors so the sweeps stay
      * branchless: `vx_open`/`vy_open` are the open-face factors on the two velocity grids, and
      * `p_keep` is zero on solid cells. All absent when `has_rigid` is 0, which costs nothing. */
-    const REAL *vx_open; /* (nx+1)*ny: 0 on x-faces touching a solid, else 1 */
-    const REAL *vy_open; /* nx*(ny+1): 0 on y-faces touching a solid, else 1 */
-    const REAL *p_keep;  /* nx*ny: 0 on solid cells, else 1 */
+    const uint8_t *vx_open; /* (nx+1)*ny: 0 on x-faces touching a solid, else 1 */
+    const uint8_t *vy_open; /* nx*(ny+1): 0 on y-faces touching a solid, else 1 */
+    const uint8_t *p_keep;  /* nx*ny: 0 on solid cells, else 1 */
     int32_t has_rigid;
 
     /* Prescribed (hard) sources — the counterpart of add_prescribed_source in the reference scheme,
@@ -1017,13 +1019,13 @@ static void mask_velocity_2d(const acfdtd2d *s, int32_t i_start, int32_t i_end) 
     const int32_t ny = s->ny;
     for (int32_t i = i_start; i < i_end; i++) {
         REAL *vy = s->vy + (int64_t)i * (ny + 1);
-        const REAL *vyo = s->vy_open + (int64_t)i * (ny + 1);
-        for (int32_t j = 0; j < ny + 1; j++) vy[j] *= vyo[j];
+        const uint8_t *vyo = s->vy_open + (int64_t)i * (ny + 1);
+        for (int32_t j = 0; j < ny + 1; j++) vy[j] *= (REAL)vyo[j];
 
         if (i >= 1) {
             REAL *vx = s->vx + (int64_t)i * ny;
-            const REAL *vxo = s->vx_open + (int64_t)i * ny;
-            for (int32_t j = 0; j < ny; j++) vx[j] *= vxo[j];
+            const uint8_t *vxo = s->vx_open + (int64_t)i * ny;
+            for (int32_t j = 0; j < ny; j++) vx[j] *= (REAL)vxo[j];
         }
     }
 }
@@ -1035,8 +1037,8 @@ static void zero_rigid_pressure_2d(const acfdtd2d *s, int32_t i_start, int32_t i
     const int32_t ny = s->ny;
     for (int32_t i = i_start; i < i_end; i++) {
         REAL *p = s->p + (int64_t)i * ny;
-        const REAL *keep = s->p_keep + (int64_t)i * ny;
-        for (int32_t j = 0; j < ny; j++) p[j] *= keep[j];
+        const uint8_t *keep = s->p_keep + (int64_t)i * ny;
+        for (int32_t j = 0; j < ny; j++) p[j] *= (REAL)keep[j];
     }
 }
 
@@ -1144,9 +1146,9 @@ typedef struct {
     REAL *previous; /* the oldest level, overwritten with the newest; pointers swap each step */
 
     /* Rigid obstacles (0/1 face-open factors and a solid-cell mask), all NULL when has_rigid is 0. */
-    const REAL *x_open; /* (nx-1)*ny: 0 on x-faces touching a solid, else 1 */
-    const REAL *y_open; /* nx*(ny-1): 0 on y-faces touching a solid, else 1 */
-    const REAL *p_keep; /* nx*ny: 0 on solid cells, else 1 */
+    const uint8_t *x_open; /* (nx-1)*ny: 0 on x-faces touching a solid, else 1 */
+    const uint8_t *y_open; /* nx*(ny-1): 0 on y-faces touching a solid, else 1 */
+    const uint8_t *p_keep; /* nx*ny: 0 on solid cells, else 1 */
     int32_t has_rigid;
 
     /* Locally-reacting walls, as the three-level relation. wall_a is a = c dt xi / (2 dx), summed
@@ -1247,10 +1249,10 @@ static inline REAL laplacian_2d(const acfdtd2d_scalar *s, int32_t i, int32_t j) 
         if (j < ny - 1) lap += cur[c + 1] - here;
         if (j > 0) lap -= here - cur[c - 1];
     } else {
-        if (i < nx - 1) lap += s->x_open[c] * (cur[c + ny] - here);
-        if (i > 0) lap -= s->x_open[c - ny] * (here - cur[c - ny]);
-        if (j < ny - 1) lap += s->y_open[(int64_t)i * (ny - 1) + j] * (cur[c + 1] - here);
-        if (j > 0) lap -= s->y_open[(int64_t)i * (ny - 1) + j - 1] * (here - cur[c - 1]);
+        if (i < nx - 1) lap += (REAL)s->x_open[c] * (cur[c + ny] - here);
+        if (i > 0) lap -= (REAL)s->x_open[c - ny] * (here - cur[c - ny]);
+        if (j < ny - 1) lap += (REAL)s->y_open[(int64_t)i * (ny - 1) + j] * (cur[c + 1] - here);
+        if (j > 0) lap -= (REAL)s->y_open[(int64_t)i * (ny - 1) + j - 1] * (here - cur[c - 1]);
     }
     return lap;
 }
@@ -1275,8 +1277,8 @@ static void zero_rigid_pressure_scalar_2d(const acfdtd2d_scalar *s, int32_t i_st
     const int32_t ny = s->ny;
     for (int32_t i = i_start; i < i_end; i++) {
         REAL *p = s->previous + (int64_t)i * ny;
-        const REAL *keep = s->p_keep + (int64_t)i * ny;
-        for (int32_t j = 0; j < ny; j++) p[j] *= keep[j];
+        const uint8_t *keep = s->p_keep + (int64_t)i * ny;
+        for (int32_t j = 0; j < ny; j++) p[j] *= (REAL)keep[j];
     }
 }
 
@@ -1381,7 +1383,7 @@ static void cpml_velocity_2d(const acfdtd2d_scalar *s, int32_t start, int32_t en
             for (int64_t c = 0; c < nj; c++) {
                 const int64_t here = fi * ny + j0 + c;
                 REAL g = (cur[here] - cur[here - ny]) * inverse_dx;
-                if (s->has_rigid) g *= s->x_open[here - ny];
+                if (s->has_rigid) g *= (REAL)s->x_open[here - ny];
                 psi[c] = b * psi[c] + a * g;
                 v[c] = v[c] - cv * (g / kappa + psi[c]);
             }
@@ -1396,7 +1398,7 @@ static void cpml_velocity_2d(const acfdtd2d_scalar *s, int32_t start, int32_t en
                 if (fj <= 0 || fj >= ny) continue;
                 const int64_t here = i * ny + fj;
                 REAL g = (cur[here] - cur[here - 1]) * inverse_dx;
-                if (s->has_rigid) g *= s->y_open[i * (ny - 1) + fj - 1];
+                if (s->has_rigid) g *= (REAL)s->y_open[i * (ny - 1) + fj - 1];
                 psi[c] = s->by_v[fj] * psi[c] + s->ay_v[fj] * g;
                 v[c] = v[c] - cv * (g / s->ky_v[fj] + psi[c]);
             }
