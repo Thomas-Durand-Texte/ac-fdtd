@@ -27,3 +27,5 @@ data/
 *.wav
 *.npz
 *.h5
+# Quire: project actions and terminal logs (not committed)
+.quire/

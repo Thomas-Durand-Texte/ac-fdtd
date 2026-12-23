@@ -18,14 +18,20 @@ of a reverberant field.*
 ## What it does
 
 - **Rooms.** Rectangular geometry, walls specified by absorption coefficient or admittance,
-  from rigid to impedance-matched.
-- **Free field.** A graded matched layer, with its reflection measured rather than assumed.
+  from rigid to impedance-matched, and rigid obstacles of any staircased shape as a mask of
+  solid cells.
+- **Free field.** A graded matched layer, with its reflection measured rather than assumed;
+  and on the pressure-only schemes a CFS-CPML: 24 cells of it leave less than −45 dB of a pulse
+  sent in all directions, corners included (measured in 2D).
 - **Air.** The full ISO 9613-1 attenuation — classical losses plus oxygen and nitrogen
   relaxation — as a property of the medium, parameterised by temperature, humidity and pressure.
 - **Output.** Band-limited excitation, deconvolution, receivers, wav export at 48 kHz, and the
   usual room-acoustics parameters: Schroeder decay, TR20/TR30, EDT, C50.
+- **Two dimensions.** A 2D peer of the scheme with the same walls, layer, air and energy
+  identity, for plane problems and quick studies.
 - **Speed.** Three interchangeable backends — NumPy (reference), PyTorch (CPU/MPS/CUDA), and a
-  compiled C loop — plus a pressure-only variant five times faster again.
+  compiled C loop (2D: NumPy and C) — plus a pressure-only variant in half the memory and two to
+  three times faster again.
 
 ```python
 from ac_fdtd import Room, simulate_impulse_response, write_wav
@@ -41,7 +47,7 @@ write_wav("room.wav", response.signals, response.sample_rate)
 ```
 
 ```bash
-uv sync --extra dev && uv run pytest      # 100 tests
+uv sync --extra dev && uv run pytest      # 750+ tests
 uv sync --extra torch                     # optional GPU path; the C one needs only a compiler
 ```
 
@@ -124,9 +130,10 @@ step written as whole-array operations moves about forty passes over memory wher
 moves 48 bytes per cell.
 
 Eliminating velocity entirely (the second-order wave equation on pressure alone) removes half
-the fields and is **five times faster again**, at 87 % of the machine's streaming bandwidth. It
-reproduces the pressure–velocity scheme to round-off — the two are algebraically the same
-scheme — and currently supports rigid walls only.
+the fields. It reproduces the pressure–velocity scheme to round-off — the two are algebraically
+the same scheme — and halves the memory. With rigid walls only, as in the column above, it was
+**five times faster again**, at 87 % of the machine's streaming bandwidth. A more recent
+measurement gives **2.5–3.1×**, rising with grid size: that is the figure to count on.
 
 So the order of operations for speed is: **fix the resolution, fuse the loop, then choose the
 device.** Not the order the hardware specifications suggest.
@@ -166,6 +173,9 @@ between the fastest and slowest backend.
 | 4 kHz | 110 M | 2.9 GB | 10.8 h | 47 min | 32 min | **7 min** |
 | 8 kHz | 885 M | 23 GB | 173 h | 12.6 h | 8.5 h | **1.9 h** |
 
+The pressure-only column comes from the first measurement above. On the more recent one, expect it
+to be two to three times faster than the C fp32 column rather than five.
+
 ---
 
 ## Layout
@@ -175,12 +185,15 @@ src/ac_fdtd/
   scheme.py       the reference solver, and the module docstring worth reading first
   boundaries.py   walls and the absorbing layer
   air.py          ISO 9613-1, and the relaxing medium that has its attenuation
+  scalar.py       the pressure-only reference, the same scheme in two arrays
+  cpml.py         the CFS-CPML open boundary of the pressure-only schemes
   dispersion.py   what the grid does to the speed of sound
   room.py         the short path: a room, a source, an impulse response
   metrics.py      Schroeder, TR20/TR30, EDT, C50, Sabine, Eyring
+  *2d.py          the 2D peers: scheme2d, scalar2d, boundaries2d, cpml2d, grid2d, analytic2d
   torch_backend.py · c_backend.py · c/acfdtd.c
 scripts/          one per study; each regenerates its own figure
-tests/            100 tests, including cross-backend parity
+tests/            750+ tests, including cross-backend parity
 ```
 
 | Document | What it is |
