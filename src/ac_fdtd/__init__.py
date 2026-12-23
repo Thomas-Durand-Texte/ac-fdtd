@@ -16,6 +16,15 @@ from .grid import Grid, max_stable_time_step
 from .grid2d import Grid2D, max_stable_time_step_2d
 from .io import resample, write_wav
 from .medium import AIR, Medium
+from .membrane import (
+    MassSpringDamper,
+    MembraneDriver,
+    MembraneFaces,
+    MembraneRecord,
+    PrescribedVelocity,
+    membrane_faces,
+    membrane_force,
+)
 from .room import ImpulseResponse, Room, simulate_impulse_response
 from .scalar import ScalarFDTD
 from .scalar2d import ScalarFDTD2D
@@ -35,7 +44,12 @@ __all__ = [
     "Grid",
     "Grid2D",
     "ImpulseResponse",
+    "MassSpringDamper",
     "Medium",
+    "MembraneDriver",
+    "MembraneFaces",
+    "MembraneRecord",
+    "PrescribedVelocity",
     "Room",
     "ScalarFDTD",
     "ScalarFDTD2D",
@@ -47,6 +61,8 @@ __all__ = [
     "discrete_mode_frequency",
     "max_stable_time_step",
     "max_stable_time_step_2d",
+    "membrane_faces",
+    "membrane_force",
     "mode_frequency",
     "gaussian_pulse",
     "mode_initial_state",

@@ -58,10 +58,15 @@ from .boundaries import (
 )
 from .grid import Grid, max_stable_time_step
 from .medium import AIR, Medium
+from .membrane import MembraneDriver, MembraneFaces, MembraneRecord, membrane_force
 
 __all__ = ["AcousticFDTD"]
 
 _AXES = (0, 1, 2)
+
+# Relative mismatch allowed between a driver's dt and the grid's. Wide enough for one computed in
+# another order of operations, and too small to drift by a step in any run.
+_DT_TOLERANCE = 1e-9
 
 
 def _upper(axis: int) -> tuple[slice, ...]:
@@ -241,6 +246,9 @@ class AcousticFDTD:
             self._rigid_cells = rigid
             self._open = [~(rigid[_lower(axis)] | rigid[_upper(axis)]) for axis in _AXES]
 
+        # Membranes: where they are, what drives them, and one (force, velocity, record) per step.
+        self._membranes: list[tuple[MembraneFaces, MembraneDriver, list[tuple]]] = []
+
     @property
     def vx(self) -> np.ndarray:
         return self.velocity[0]
@@ -324,6 +332,73 @@ class AcousticFDTD:
         else:
             raise ValueError(f"kind must be 'pressure' or 'velocity', got {kind!r}")
 
+    def add_membrane(self, faces: MembraneFaces, driver: MembraneDriver) -> int:
+        """Let a plug of solid cells move as a rigid piston, and return its number.
+
+        Every step, the driver gets the air force on the plug and returns the velocity of its
+        faces; see :mod:`ac_fdtd.membrane`.
+
+        **The driver must have been built for this solver's time step**: pass it ``solver.dt``.
+        The time step is not sent along with the force. A driver that has a ``dt`` attribute is
+        refused here if it differs from :attr:`dt`; one that has none is trusted, and if it
+        assumes another time step the run completes and its result is wrong.
+
+        Args:
+            faces: From :func:`~ac_fdtd.membrane.membrane_faces`, with this solver's
+                ``rigid_cells``.
+            driver: A new one per membrane and per run, since it holds the membrane's state.
+
+        Raises:
+            ValueError: After the first step, when the driver could no longer start in time with
+                the grid; if ``dt`` differs; if the moving mass is less than ``rho*dx*Sd``, under
+                which the explicit coupling may be unstable; or if ``faces`` does not fit this
+                solver's solids or shares a face with another membrane.
+        """
+        if self.step_index != 0:
+            raise ValueError("a membrane must be added before the first step")
+        if self._rigid_cells is None or faces.shape != self.grid.shape:
+            raise ValueError("the membrane's faces were not built from this solver's rigid_cells")
+        rigid = self._rigid_cells.reshape(-1)
+        stride = math.prod(self.grid.shape[faces.axis + 1 :]) * faces.normal_sign
+        fluid = np.concatenate([faces.front, faces.back])
+        plug = np.concatenate([faces.front - stride, faces.back + stride])
+        if rigid[fluid].any() or not rigid[plug].all():
+            raise ValueError("the membrane's faces were not built from this solver's rigid_cells")
+        area = faces.front.size * self.grid.dx**2
+        if not math.isclose(faces.area, area, rel_tol=1e-9):
+            raise ValueError(f"the membrane's area {faces.area} m2 is not {area} m2: another dx?")
+        for other, other_driver, _ in self._membranes:
+            if other_driver is driver:
+                raise ValueError("this driver already moves another membrane")
+            if other.axis == faces.axis and np.intersect1d(other.faces, faces.faces).size:
+                raise ValueError("two membranes share a face")
+
+        driver_dt = getattr(driver, "dt", None)
+        if driver_dt is not None and not math.isclose(driver_dt, self.dt, rel_tol=_DT_TOLERANCE):
+            raise ValueError(
+                f"the driver was built for dt = {driver_dt!r} s and the grid runs at "
+                f"{self.dt!r} s: build it with dt=solver.dt"
+            )
+        air_mass = self.medium.density * self.grid.dx * faces.area
+        # `not >=`, so that a NaN is refused too.
+        if not driver.moving_mass >= air_mass:
+            raise ValueError(
+                f"moving mass {driver.moving_mass:.3g} kg is less than rho*dx*Sd = "
+                f"{air_mass:.3g} kg: the coupling may be unstable, use a smaller dx"
+            )
+        self._membranes.append((faces, driver, []))
+        return len(self._membranes) - 1
+
+    def recorded_membrane(self, membrane: int) -> MembraneRecord:
+        """Force, velocity and driver channels of a membrane, one sample per step."""
+        samples = self._membranes[membrane][2]
+        extras = [extra for _, _, extra in samples]
+        return MembraneRecord(
+            force=np.array([force for force, _, _ in samples]),
+            velocity=np.array([velocity for _, velocity, _ in samples]),
+            driver={name: np.array([e[name] for e in extras]) for name in (extras or [{}])[0]},
+        )
+
     def add_pressure_receiver(self, point: tuple[float, float, float]) -> int:
         """Record the pressure at ``point`` every step from now on, and return its channel.
 
@@ -372,12 +447,15 @@ class AcousticFDTD:
         self._apply_prescribed_velocity()
         if self._rigid_cells is not None:
             self._apply_rigid_velocity()
+        # After the solids, whose faces these are. The pressure is still p^n.
+        self._move_membranes()
         self._update_pressure()
         self._damp(self.p, self._pressure_damping)
         self._inject_sources()
         self._apply_prescribed_pressure()
         if self._rigid_cells is not None:
-            # Only a source placed inside a solid can have put anything here.
+            # Only a source placed inside a solid, or a membrane more than one cell thick (its two
+            # sides move, the cells between do not see both), can have put anything here.
             self.p[self._rigid_cells] = 0.0
         self.step_index += 1
         for index, samples in self._receivers:
@@ -392,6 +470,15 @@ class AcousticFDTD:
         """Hold the velocity at zero on every face touching a solid cell (``v.n = 0``)."""
         for axis in _AXES:
             self.velocity[axis][_interior_faces(axis)] *= self._open[axis]
+
+    def _move_membranes(self) -> None:
+        """Set the faces of each membrane to the ``u^{n+1/2}`` its driver answers to ``p^n``."""
+        for faces, driver, samples in self._membranes:
+            force = membrane_force(self.p.reshape(-1), faces)
+            velocity = float(driver.step(force))
+            self.velocity[faces.axis].reshape(-1)[faces.faces] = faces.normal_sign * velocity
+            record = getattr(driver, "record", None)
+            samples.append((force, velocity, dict(record()) if record is not None else {}))
 
     def run(self, n_steps: int) -> None:
         for _ in range(n_steps):
@@ -480,6 +567,10 @@ class AcousticFDTD:
         ``v^{n-1/2}.v^{n+1/2}`` turns the mixed-time product into terms of the stored state
         plus a coupling correction. Dropping that correction is the classic way to get an
         energy that wobbles at O(dt) and looks like a physics result.
+
+        This is the energy of the air. A membrane's faces are left out: what moves there is the
+        membrane, whose energy its driver knows. The air gains from it, per step and exactly,
+        ``-dt * u^{n+1/2} * (F^n + F^{n+1}) / 2``.
         """
         medium = self.medium
         cell_volume = self.grid.dx**3
@@ -492,6 +583,10 @@ class AcousticFDTD:
         coupling = 0.0
         for axis in _AXES:
             component = self.velocity[axis]
+            moving = [faces.faces for faces, _, _ in self._membranes if faces.axis == axis]
+            if moving:
+                component = component.copy()
+                component.reshape(-1)[np.concatenate(moving)] = 0.0
             flat = component.ravel()
             kinetic += 0.5 * medium.density * float(np.dot(flat, flat))
             gradient = (self.p[_upper(axis)] - self.p[_lower(axis)]) / self.grid.dx

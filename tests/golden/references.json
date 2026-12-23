@@ -620,6 +620,33 @@
     "peak": 830.7440621831724
    }
   },
+  "AcousticFDTD-mask": {
+   "recorded_pressure": {
+    "sha256": "766c33f4392e738e3163bcaf3be7a55b9f981bba00318406f1915d62c26c39ce",
+    "rms": 90.95671820128595,
+    "peak": 337.256016264481
+   },
+   "p": {
+    "sha256": "27265ee6865507afb729bebf040619dfd5443df410a68f663fd345ddea83aecc",
+    "rms": 39.50134365179401,
+    "peak": 192.34143962686753
+   },
+   "velocity_0": {
+    "sha256": "b48ec608a0f31988586a37070822b58c5fc01a4eaf93b238b6e2206bdf37e558",
+    "rms": 0.05307483421802593,
+    "peak": 0.27622885322178403
+   },
+   "velocity_1": {
+    "sha256": "c2163ea071725ea271e1b3445addad3fb96cf0d9683f7edd98a2a7909cfb863d",
+    "rms": 0.05292544788244089,
+    "peak": 0.2681910740665604
+   },
+   "velocity_2": {
+    "sha256": "533d273c3583d3dadbee9bbd7df49562a03585084486ba50fb583438b27c5757",
+    "rms": 0.0544981750187626,
+    "peak": 0.2879592601275351
+   }
+  },
   "AcousticFDTD2D-mask": {
    "recorded_pressure": {
     "sha256": "37cb509ebf50168b73acaa05f7d523b51d9f9608742060cc357de1273b454f4c",

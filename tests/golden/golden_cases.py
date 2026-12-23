@@ -134,6 +134,10 @@ def _cases() -> dict[str, Callable[[], Outputs]]:
         add(sc + "mask-cpml", scalar, rigid_cells=solid, absorbing_boundary=cpml)
         add(sc + "prescribed-pressure", scalar, _drive_pressure)
 
+    # Its own case and not a line of the loop: the 2D peer takes prescribed velocities as well.
+    cases["AcousticFDTD-mask"] = lambda: _run(
+        AcousticFDTD(GRIDS[3], walls=WALLS[3], rigid_cells=_solid(3)), 3, _drive_velocity
+    )
     # The features only the 2D references have today.
     grid, walls, solid = GRIDS[2], WALLS[2], _solid(2)
     cases["AcousticFDTD2D-mask"] = lambda: _run(
