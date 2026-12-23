@@ -1185,14 +1185,16 @@ class CScalarFDTD:
 
     def add_velocity_receiver(self, point: tuple[float, float, float], axis: int) -> int:
         """``v^{n-1/2}`` on the lower face of ``point`` along ``axis``, rebuilt from the two cells
-        as :meth:`ac_fdtd.scalar.ScalarFDTD.add_velocity_receiver` does; zero on a lower wall."""
+        as :meth:`ac_fdtd.scalar.ScalarFDTD.add_velocity_receiver` does; zero on a lower
+        wall and on a face of a solid cell."""
         cell = self.grid.cell_index(point)
+        lower = -1  # the kernel records 0 for it
         if cell[axis] > 0:
             below = list(cell)
             below[axis] -= 1
-            lower = self._flat(tuple(below))
-        else:
-            lower = -1
+            rigid = self._rigid
+            if rigid is None or not (rigid[cell] or rigid[tuple(below)]):
+                lower = self._flat(tuple(below))
         self._velocity_probes.append((self._flat(cell), lower))
         self._velocity_running = np.append(self._velocity_running, 0.0)
         return len(self._velocity_probes) - 1

@@ -145,8 +145,8 @@ def test_a_source_inside_a_solid_cell_does_nothing():
 
 
 def test_sources_and_receivers_around_obstacles():
-    """A pressure receiver in a solid cell records zeros; a velocity probe with one solid cell is
-    rebuilt from the two pressures like any other (not zero), one with two solid cells is zero."""
+    """A pressure receiver in a solid cell records zeros; a velocity probe on a face of a solid
+    cell too, whatever the pressure on its other side."""
     rigid = _complex()
     reference, compiled = _pair(walls=ASYMMETRIC, rigid_cells=rigid)
     _both(reference, compiled, "add_volume_source", INTERIOR, _signal(8))
@@ -173,10 +173,10 @@ def test_sources_and_receivers_around_obstacles():
     _assert_same_state(compiled, reference)
     assert np.all(pressure[0] == 0.0)
     assert np.max(np.abs(pressure[1])) > 0.0
-    assert np.max(np.abs(velocity[0])) > 0.0
-    assert np.all(velocity[1] == 0.0)
+    for closed in (0, 1, 3):
+        assert np.all(velocity[closed] == 0.0)
     assert np.max(np.abs(velocity[2])) > 0.0
-    assert np.max(np.abs(velocity[3])) > 0.0
+    assert np.max(np.abs(velocity[4])) > 0.0
 
 
 def test_a_solid_partition_blocks_everything():

@@ -372,7 +372,7 @@ class ScalarFDTD2D:
         field. The recorded sample is ``v^{n-1/2}``, half a step behind the pressure at the same
         index — exactly the offset :meth:`AcousticFDTD2D.probe_velocity` documents; average two
         consecutive samples to recentre on a whole step. The lower face of a boundary cell is the
-        rigid wall line, which is always zero.
+        rigid wall line, which is always zero, and so is a face of a solid cell, absorbing or not.
         """
         index = self.grid.cell_index(point)
         self._velocity_receivers.append([index, axis, 0.0, []])
@@ -612,6 +612,9 @@ class ScalarFDTD2D:
         inverse_dx = self._inverse_dx
 
         gradient_x = (p[1:, :] - p[:-1, :]) * inverse_dx
+        if self._x_open is not None:
+            # A face against a solid: with no gradient its memory and its velocity stay at 0.
+            gradient_x = gradient_x * self._x_open
         mask_x = self._need_x[1:-1, :]
         self._psi_vx[1:-1, :] = np.where(
             mask_x,
@@ -622,6 +625,8 @@ class ScalarFDTD2D:
         self.vx[1:-1, :] = np.where(mask_x, self.vx[1:-1, :] - update_x, self.vx[1:-1, :])
 
         gradient_y = (p[:, 1:] - p[:, :-1]) * inverse_dx
+        if self._y_open is not None:
+            gradient_y = gradient_y * self._y_open
         mask_y = self._need_y[:, 1:-1]
         self._psi_vy[:, 1:-1] = np.where(
             mask_y,
@@ -769,6 +774,9 @@ class ScalarFDTD2D:
             if index[axis] > 0:
                 lower = list(index)
                 lower[axis] -= 1
+                rigid = self._rigid_cells
+                if rigid is not None and (rigid[index] or rigid[tuple(lower)]):
+                    continue  # closed: the p = 0 stored in a solid is no pressure to differentiate
                 record[2] = running - coefficient * (p[index] - p[tuple(lower)])
 
     def _apply_prescribed_pressure(self, p_new: np.ndarray) -> None:

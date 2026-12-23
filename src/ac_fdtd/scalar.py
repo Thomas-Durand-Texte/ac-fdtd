@@ -310,7 +310,8 @@ class ScalarFDTD:
 
         One running value per probe (``v^{n+1/2} = v^{n-1/2} - (dt/(rho dx))(p_here - p_lower)``),
         O(1) not a grid; half a step behind the pressure, exactly as the first-order probe is.
-        On a face of a membrane it reads the membrane's velocity, along ``+axis``.
+        On a face of a membrane it reads the membrane's velocity, along ``+axis``. On any other face
+        of a solid, as on a wall of the room, it reads 0, whatever the face absorbs.
         """
         index = self.grid.cell_index(point)
         self._velocity_receivers.append([index, axis, 0.0, []])
@@ -470,6 +471,9 @@ class ScalarFDTD:
         for axis in _AXES:
             faces = _interior_faces(axis)
             gradient = (p[_upper(axis)] - p[_lower(axis)]) * inverse_dx
+            if self._open[axis] is not None:
+                # A face against a solid: with no gradient its memory and its velocity stay at 0.
+                gradient = gradient * self._open[axis]
             mask = self._need[axis][faces]
             kappa = _broadcast(self._kappa_v[axis][1:-1], axis)
             b = _broadcast(self._b_v[axis][1:-1], axis)
@@ -618,6 +622,9 @@ class ScalarFDTD:
             if index[axis] > 0:
                 lower = list(index)
                 lower[axis] -= 1
+                rigid = self._rigid_cells
+                if rigid is not None and (rigid[index] or rigid[tuple(lower)]):
+                    continue  # closed: the p = 0 stored in a solid is no pressure to differentiate
                 record[2] = running - coefficient * (p[index] - p[tuple(lower)])
 
     def _apply_prescribed_pressure(self, p_new: np.ndarray) -> None:

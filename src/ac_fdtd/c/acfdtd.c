@@ -252,8 +252,8 @@ typedef struct {
 
     /* Velocity receivers: only the face difference p[cell] - p[cell - e_axis] of the current level,
      * taken before each step's update (rows of n_steps). The running sum the reference keeps in
-     * fp64 is done by the caller, per chunk; a probe on a lower wall has velocity_lower = -1 and
-     * records 0, its face being the wall. */
+     * fp64 is done by the caller, per chunk; a probe on a lower wall or on a face of a solid has
+     * velocity_lower = -1 and records 0, its face being closed. */
     int64_t n_velocity;
     const int64_t *velocity_cell;
     const int64_t *velocity_lower;
@@ -470,6 +470,7 @@ static const int64_t *cpml_region_of_3d(const acfdtd_scalar *s, int32_t unit, in
  * x faces of plane i0 + r and, while r is a cell plane, the y and z faces of that cell plane. Per
  * face, in the reference's operation order:
  *     g = (p_upper - p_lower) * (1/dx)
+ *     g = g * open, 0 on a face touching a solid, whose psi and v then stay at 0
  *     psi = b psi + a g
  *     v = v - cv (g / kappa + psi)
  * reading only p^n (`current`), so every face is independent of every other. */
@@ -494,7 +495,8 @@ static void cpml_velocity_3d(const acfdtd_scalar *s, int32_t start, int32_t end)
                 for (int64_t ck = 0; ck < nk; ck++) {
                     const int64_t f = cj * nk + ck;
                     const int64_t here = fi * stride_x + (j0 + cj) * nz + k0 + ck;
-                    const REAL g = (cur[here] - cur[here - stride_x]) * inverse_dx;
+                    REAL g = (cur[here] - cur[here - stride_x]) * inverse_dx;
+                    if (s->has_rigid) g *= s->x_open[here - stride_x];
                     psi[f] = b * psi[f] + a * g;
                     v[f] = v[f] - cv * (g / kappa + psi[f]);
                 }
@@ -512,7 +514,8 @@ static void cpml_velocity_3d(const acfdtd_scalar *s, int32_t start, int32_t end)
                 for (int64_t ck = 0; ck < nk; ck++) {
                     const int64_t f = cj * nk + ck;
                     const int64_t here = i * stride_x + fj * nz + k0 + ck;
-                    const REAL g = (cur[here] - cur[here - nz]) * inverse_dx;
+                    REAL g = (cur[here] - cur[here - nz]) * inverse_dx;
+                    if (s->has_rigid) g *= s->y_open[i * (ny - 1) * nz + (fj - 1) * nz + k0 + ck];
                     psi[f] = b * psi[f] + a * g;
                     v[f] = v[f] - cv * (g / kappa + psi[f]);
                 }
@@ -526,7 +529,8 @@ static void cpml_velocity_3d(const acfdtd_scalar *s, int32_t start, int32_t end)
                     if (fk <= 0 || fk >= nz) continue;
                     const int64_t f = cj * (nk + 1) + ck;
                     const int64_t here = i * stride_x + (j0 + cj) * nz + fk;
-                    const REAL g = (cur[here] - cur[here - 1]) * inverse_dx;
+                    REAL g = (cur[here] - cur[here - 1]) * inverse_dx;
+                    if (s->has_rigid) g *= s->z_open[(i * ny + j0 + cj) * (nz - 1) + fk - 1];
                     psi[f] = s->bz_v[fk] * psi[f] + s->az_v[fk] * g;
                     v[f] = v[f] - cv * (g / s->kz_v[fk] + psi[f]);
                 }
@@ -1354,6 +1358,7 @@ static const int64_t *cpml_region_of(const acfdtd2d_scalar *s, int32_t unit, int
  * row i0 + r and, while r is a cell row, the y faces of that cell row. Per face, in the
  * reference's operation order:
  *     g = (p_upper - p_lower) * (1/dx)
+ *     g = g * open, 0 on a face touching a solid, whose psi and v then stay at 0
  *     psi = b psi + a g
  *     v = v - cv (g / kappa + psi)
  * reading only p^n (`current`), so every face is independent of every other. */
@@ -1375,7 +1380,8 @@ static void cpml_velocity_2d(const acfdtd2d_scalar *s, int32_t start, int32_t en
             const REAL b = s->bx_v[fi], a = s->ax_v[fi], kappa = s->kx_v[fi];
             for (int64_t c = 0; c < nj; c++) {
                 const int64_t here = fi * ny + j0 + c;
-                const REAL g = (cur[here] - cur[here - ny]) * inverse_dx;
+                REAL g = (cur[here] - cur[here - ny]) * inverse_dx;
+                if (s->has_rigid) g *= s->x_open[here - ny];
                 psi[c] = b * psi[c] + a * g;
                 v[c] = v[c] - cv * (g / kappa + psi[c]);
             }
@@ -1389,7 +1395,8 @@ static void cpml_velocity_2d(const acfdtd2d_scalar *s, int32_t start, int32_t en
                 const int64_t fj = j0 + c; /* y face between cells fj - 1 and fj */
                 if (fj <= 0 || fj >= ny) continue;
                 const int64_t here = i * ny + fj;
-                const REAL g = (cur[here] - cur[here - 1]) * inverse_dx;
+                REAL g = (cur[here] - cur[here - 1]) * inverse_dx;
+                if (s->has_rigid) g *= s->y_open[i * (ny - 1) + fj - 1];
                 psi[c] = s->by_v[fj] * psi[c] + s->ay_v[fj] * g;
                 v[c] = v[c] - cv * (g / s->ky_v[fj] + psi[c]);
             }

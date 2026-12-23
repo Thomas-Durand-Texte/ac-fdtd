@@ -24,7 +24,7 @@ and when; this file is the current picture and gets rewritten.
 | Export | Polyphase resampling and 32-bit float wav |
 | Backends | NumPy (fp64), PyTorch (CPU/MPS/CUDA, fp32/fp64), C (pthreads, fp32/fp64); 2D has NumPy + a C kernel (`CAcousticFDTD2D`), no Torch yet |
 | Variant | Pressure-only ("scalar", three-level) scheme: NumPy references **`ScalarFDTD2D`** / **`ScalarFDTD`** (3D) and a compiled **`CScalarFDTD2D`** — rigid + locally-reacting walls + rigid obstacles + volume sources + pressure & (reconstructed) velocity receivers, **bit-identical** to the p–v schemes, in **two cell arrays not 1+d** (measured −51% RAM in 3D, −33% in 2D). The 2D C kernel runs 1.8–2.5× the p–v C kernel; the 3D C kernel is the remaining step |
-| Open boundary | Both scalar schemes take a **CFS-CPML** (`AbsorbingBoundary` / `AbsorbingBoundary2D`) on any subset of walls: a true PML, measured −45 dB+ absorbing a pulse into the corners (all angles), far past the sponge layer and the locally-reacting wall (which saturates near −13 dB obliquely). Velocity + the memory fields live only in the boundary shell, so a closed room is still two arrays. A shallow tuned skin (`partial_skin`) is the same mechanism as an angle-robust partial absorber |
+| Open boundary | Both scalar schemes take a **CFS-CPML** (`AbsorbingBoundary` / `AbsorbingBoundary2D`) on any subset of walls: a true PML, measured −45 dB+ absorbing a pulse into the corners (all angles), far past the sponge layer and the locally-reacting wall (which saturates near −13 dB obliquely). Velocity + the memory fields live only in the boundary shell, so a closed room is still two arrays. A shallow tuned skin (`partial_skin`) is the same mechanism as an angle-robust partial absorber. Solid cells inside the shell are rigid, so a baffle can cross it (an `obstacle_admittance` does not act there) |
 
 ## What is deliberately not there
 
@@ -116,7 +116,8 @@ reference leads; the compiled kernels mirror it.
 
 **Golden outputs.** `tests/golden/` pins what the four NumPy references produce, bit for bit on the
 platform that recorded them and to round-off elsewhere. A change that means to move the numbers
-records them again with `uv run python tests/golden/golden_cases.py`.
+records them again with `uv run python tests/golden/golden_cases.py`. Done once: the two `mask-cpml`
+cases, when solid cells inside the CPML shell became rigid (they acted as a p = 0 surface).
 
 **Rigid obstacles (3D p–v).** `AcousticFDTD(rigid_cells=…)` is the 2D mask below with one more axis:
 energy exact, equal to `ScalarFDTD` with the same mask to round-off. NumPy only: the 3D C and Torch
