@@ -94,6 +94,25 @@ typedef struct {
 
     const int64_t *receiver_index;
     REAL *recording; /* n_receivers rows of n_steps */
+
+    /* Rigid obstacles, as ac_fdtd.scheme.AcousticFDTD: a face against a solid is held at zero and
+     * so is the pressure of a solid cell. The masks are those of acfdtd_scalar, on the interior
+     * faces only; when has_rigid is 0 they are placeholders and are never read. */
+    const uint8_t *x_open;
+    const uint8_t *y_open;
+    const uint8_t *z_open;
+    const uint8_t *p_keep;
+    int32_t has_rigid;
+
+    /* Membranes: all the faces of membrane m, membrane_index[membrane_offset[m] ..
+     * membrane_offset[m + 1]) in the velocity array of membrane_axis[m], take membrane_value[m],
+     * the velocity along +axis. The caller sets the value before every step, so with a membrane
+     * it runs one step per call. */
+    int64_t n_membranes;
+    const int64_t *membrane_offset;
+    const int64_t *membrane_index;
+    const int32_t *membrane_axis;
+    const REAL *membrane_value;
 } acfdtd;
 
 size_t acfdtd_struct_size(void) { return sizeof(acfdtd); }
@@ -106,7 +125,8 @@ int acfdtd_is_double(void) { return sizeof(REAL) == sizeof(double); }
  *
  * Each cell owns the three faces on its lower side, which is what makes this one loop nest
  * instead of three. The loop bounds, not a conditional, are what hold the wall faces at zero:
- * face 0 on an axis is simply never visited. */
+ * face 0 on an axis is simply never visited. With obstacles each row is multiplied by its open
+ * factors while it is still in cache, after the damping: the reference's order. */
 static void update_velocity(const acfdtd *s, int32_t i_start, int32_t i_end) {
     const int32_t ny = s->ny, nz = s->nz;
     const REAL c = s->vel_coef;
@@ -121,6 +141,10 @@ static void update_velocity(const acfdtd *s, int32_t i_start, int32_t i_end) {
             const REAL gz = fx * fy;
             for (int32_t k = 1; k < nz; k++)
                 vz[k] = (vz[k] - c * (p[k] - p[k - 1])) * (gz * s->face[2][k]);
+            if (s->has_rigid) {
+                const uint8_t *open = s->z_open + ((int64_t)i * ny + j) * (nz - 1);
+                for (int32_t k = 1; k < nz; k++) vz[k] *= (REAL)open[k - 1];
+            }
 
             if (j >= 1) {
                 REAL *vy = s->vy + ((int64_t)i * (ny + 1) + j) * nz;
@@ -128,6 +152,10 @@ static void update_velocity(const acfdtd *s, int32_t i_start, int32_t i_end) {
                 const REAL gy = fx * s->face[1][j];
                 for (int32_t k = 0; k < nz; k++)
                     vy[k] = (vy[k] - c * (p[k] - pj[k])) * (gy * s->cell[2][k]);
+                if (s->has_rigid) {
+                    const uint8_t *open = s->y_open + ((int64_t)i * (ny - 1) + j - 1) * nz;
+                    for (int32_t k = 0; k < nz; k++) vy[k] *= (REAL)open[k];
+                }
             }
 
             if (i >= 1) {
@@ -136,6 +164,10 @@ static void update_velocity(const acfdtd *s, int32_t i_start, int32_t i_end) {
                 const REAL gx = s->face[0][i] * fy;
                 for (int32_t k = 0; k < nz; k++)
                     vx[k] = (vx[k] - c * (p[k] - pi[k])) * (gx * s->cell[2][k]);
+                if (s->has_rigid) {
+                    const uint8_t *open = s->x_open + ((int64_t)(i - 1) * ny + j) * nz;
+                    for (int32_t k = 0; k < nz; k++) vx[k] *= (REAL)open[k];
+                }
             }
         }
     }
@@ -187,6 +219,13 @@ static void damp_pressure(const acfdtd *s, int32_t i_start, int32_t i_end) {
             for (int32_t k = 0; k < nz; k++) p[k] *= g * s->cell[2][k];
         }
     }
+}
+
+/* The reference's last act of a step with obstacles: `p[rigid] = 0`, a select so that it is +0. */
+static void zero_solid_pressure(const acfdtd *s, int32_t i_start, int32_t i_end) {
+    const int64_t plane = (int64_t)s->ny * s->nz;
+    for (int64_t c = (int64_t)i_start * plane; c < (int64_t)i_end * plane; c++)
+        if (s->p_keep[c] == 0) s->p[c] = 0;
 }
 
 /* ------------------------------------------------------- the pressure-only variant ----- */
@@ -270,6 +309,16 @@ typedef struct {
     const uint8_t *z_open;
     const uint8_t *p_keep;
     int32_t has_rigid;
+
+    /* Membranes: the cells of membrane m, front ones then back ones, are membrane_index
+     * [membrane_offset[m] .. membrane_offset[m + 1]). Each gains membrane_value[m] = K du over its
+     * membrane_divisor, which is 1 + a in front and -(1 + a) behind. The caller sets the value
+     * before every step, so with a membrane it runs one step per call. */
+    int64_t n_membranes;
+    const int64_t *membrane_offset;
+    const int64_t *membrane_index;
+    const REAL *membrane_divisor;
+    const REAL *membrane_value;
 
     /* The CFS-CPML shell, as ac_fdtd.scalar.ScalarFDTD._apply_cpml computes it; n_cpml_regions is
      * 0 without one. The 2D kernel's layout (acfdtd2d_scalar) with one more axis: the shell is
@@ -455,6 +504,14 @@ static void zero_rigid_pressure(const acfdtd_scalar *s, int32_t i_start, int32_t
         if (s->p_keep[c] == 0) s->previous[c] = 0;
 }
 
+/* Fold the change of velocity of each membrane into the new level, front cells then back cells, in
+ * the reference's order: see ac_fdtd.scalar.ScalarFDTD._move_membranes. */
+static void move_scalar_membranes(const acfdtd_scalar *s) {
+    for (int64_t m = 0; m < s->n_membranes; m++)
+        for (int64_t c = s->membrane_offset[m]; c < s->membrane_offset[m + 1]; c++)
+            s->previous[s->membrane_index[c]] += s->membrane_value[m] / s->membrane_divisor[c];
+}
+
 /* The box a dispatch unit belongs to: there are at most six, so a scan is as fast as any lookup.
  * `column` is CPML3_VUNIT or CPML3_PUNIT; `rows_extra` is 1 for face planes (one more than cell
  * planes), 0 for cell planes. */
@@ -626,6 +683,10 @@ static void damping_sweep(const void *state, int32_t start, int32_t end) {
     damp_pressure((const acfdtd *)state, start, end);
 }
 
+static void zero_solid_sweep(const void *state, int32_t start, int32_t end) {
+    zero_solid_pressure((const acfdtd *)state, start, end);
+}
+
 static void wave_sweep(const void *state, int32_t start, int32_t end) {
     scalar_sweep((const acfdtd_scalar *)state, start, end);
 }
@@ -788,13 +849,26 @@ static void finish_walls(const acfdtd *s) {
     }
 }
 
-void acfdtd_run(acfdtd *s, int64_t step_offset) {
+/* After the solids, whose faces these are, and before the pressure update reads them. */
+static void move_membranes(const acfdtd *s) {
+    REAL *const velocity[3] = {s->vx, s->vy, s->vz};
+    for (int64_t m = 0; m < s->n_membranes; m++) {
+        REAL *v = velocity[s->membrane_axis[m]];
+        for (int64_t f = s->membrane_offset[m]; f < s->membrane_offset[m + 1]; f++)
+            v[s->membrane_index[f]] = s->membrane_value[m];
+    }
+}
+
+/* Steps [first, last) of a chunk of n_steps, which is also the row length of the recording. Without
+ * a membrane the caller asks for the whole chunk at once. */
+void acfdtd_run(acfdtd *s, int64_t step_offset, int64_t first, int64_t last) {
     if (n_threads == 0) acfdtd_set_threads(0);
 
-    for (int64_t step = 0; step < s->n_steps; step++) {
+    for (int64_t step = first; step < last; step++) {
         const int64_t absolute = step_offset + step;
 
         dispatch(s, velocity_sweep, s->nx);
+        move_membranes(s);
 
         if (s->n_wall) gather_walls(s);
         dispatch(s, pressure_sweep, s->nx);
@@ -806,17 +880,20 @@ void acfdtd_run(acfdtd *s, int64_t step_offset) {
                 s->p[s->source_index[source]] +=
                     s->src_coef * s->source_signal[source * s->source_length + absolute];
 
+        /* A source in a solid, or the cells between the two sides of a thick membrane. */
+        if (s->has_rigid) dispatch(s, zero_solid_sweep, s->nx);
+
         for (int64_t receiver = 0; receiver < s->n_receivers; receiver++)
             s->recording[receiver * s->n_steps + step] = s->p[s->receiver_index[receiver]];
     }
 }
 
-/* Leaves the newest level in `current`, having swapped the two pointers once per step. The
- * caller tracks which of its two arrays that is by counting steps. */
-void acfdtd_scalar_run(acfdtd_scalar *s) {
+/* Steps [first, last) of a chunk, as above. Leaves the newest level in `current`, having swapped the
+ * two pointers once per step. The caller tracks which of its two arrays that is by counting steps. */
+void acfdtd_scalar_run(acfdtd_scalar *s, int64_t first, int64_t last) {
     if (n_threads == 0) acfdtd_set_threads(0);
 
-    for (int64_t step = 0; step < s->n_steps; step++) {
+    for (int64_t step = first; step < last; step++) {
         const int64_t absolute = s->step_offset + step;
 
         /* Velocity probes read p^n, before the update replaces anything. */
@@ -836,6 +913,8 @@ void acfdtd_scalar_run(acfdtd_scalar *s) {
         } else {
             dispatch(s, wave_sweep, s->nx);
         }
+
+        move_scalar_membranes(s);
 
         /* The CPML shell overwrites the scalar update on its cells, after the walls (whose shell
          * entries were dropped, so they never reach a shell cell) and before the sources: the

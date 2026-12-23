@@ -24,6 +24,7 @@ import ctypes
 import math
 import subprocess
 import sysconfig
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -41,6 +42,8 @@ from .cpml2d import AbsorbingBoundary2D, cpml_axis_profiles
 from .grid import Grid, max_stable_time_step
 from .grid2d import Grid2D, max_stable_time_step_2d
 from .medium import AIR, Medium
+from .membrane import MembraneDriver, MembraneFaces, MembraneRecord, membrane_force
+from .scheme import AcousticFDTD
 
 __all__ = [
     "CAcousticFDTD",
@@ -106,11 +109,13 @@ def _library(dtype: np.dtype) -> ctypes.CDLL:
         library.acfdtd_struct_size.restype = ctypes.c_size_t
         library.acfdtd_scalar_struct_size.restype = ctypes.c_size_t
         library.acfdtd_scalar_run.restype = None
+        library.acfdtd_scalar_run.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64]
         library.acfdtd_thread_count.restype = ctypes.c_int
         library.acfdtd_set_threads.restype = ctypes.c_int
         library.acfdtd_set_threads.argtypes = [ctypes.c_int]
         library.acfdtd_is_double.restype = ctypes.c_int
         library.acfdtd_run.restype = None
+        library.acfdtd_run.argtypes = [ctypes.c_void_p] + [ctypes.c_int64] * 3
         library.acfdtd2d_struct_size.restype = ctypes.c_size_t
         library.acfdtd2d_run.restype = None
         library.acfdtd2d_scalar_struct_size.restype = ctypes.c_size_t
@@ -178,6 +183,16 @@ def _structure(dtype: np.dtype) -> type[ctypes.Structure]:
             ("source_signal", pointer),
             ("receiver_index", index_pointer),
             ("recording", pointer),
+            ("x_open", _MASK_POINTER),
+            ("y_open", _MASK_POINTER),
+            ("z_open", _MASK_POINTER),
+            ("p_keep", _MASK_POINTER),
+            ("has_rigid", ctypes.c_int32),
+            ("n_membranes", ctypes.c_int64),
+            ("membrane_offset", index_pointer),
+            ("membrane_index", index_pointer),
+            ("membrane_axis", ctypes.POINTER(ctypes.c_int32)),
+            ("membrane_value", pointer),
         ]
 
     return State
@@ -274,6 +289,11 @@ def _scalar_structure(dtype: np.dtype) -> type[ctypes.Structure]:
             ("z_open", _MASK_POINTER),
             ("p_keep", _MASK_POINTER),
             ("has_rigid", ctypes.c_int32),
+            ("n_membranes", ctypes.c_int64),
+            ("membrane_offset", ctypes.POINTER(ctypes.c_int64)),
+            ("membrane_index", ctypes.POINTER(ctypes.c_int64)),
+            ("membrane_divisor", ctypes.POINTER(real)),
+            ("membrane_value", ctypes.POINTER(real)),
             ("n_cpml_regions", ctypes.c_int64),
             ("cpml_region", ctypes.POINTER(ctypes.c_int64)),
             ("cpml_velocity_units", ctypes.c_int32),
@@ -374,7 +394,70 @@ _CPML_FIELD_NAMES = ("vx", "psi_vx", "vy", "psi_vy", "psi_px", "psi_py")
 _CPML_COLUMNS = 9
 
 
-class CAcousticFDTD:
+def _solid_masks(rigid: np.ndarray) -> tuple[list[np.ndarray], np.ndarray]:
+    """The 0/1 factors of a 3D mask: per axis, of the interior faces (0 on a face touching a solid),
+    and of the cells (0 in a solid)."""
+    faces = []
+    for axis in range(3):
+        lower = tuple(slice(None, -1) if a == axis else slice(None) for a in range(3))
+        upper = tuple(slice(1, None) if a == axis else slice(None) for a in range(3))
+        faces.append(np.ascontiguousarray(~(rigid[lower] | rigid[upper]), dtype=np.uint8))
+    return faces, np.ascontiguousarray(~rigid, dtype=np.uint8)
+
+
+class _MembraneHost:
+    """The membranes of the two compiled 3D schemes, driven from Python.
+
+    The drivers are Python objects, so with a membrane the C loop returns after every step: Python
+    computes ``F^n`` from the array the kernel writes into, with the same :func:`membrane_force` as
+    the references, and hands ``u^{n+1/2}`` to the next step. That costs some 10 microseconds per
+    step and membrane, whatever the grid. Without a membrane nothing changes.
+    """
+
+    def _init_membranes(self) -> None:
+        self._membranes: list[tuple[MembraneFaces, MembraneDriver, list[tuple]]] = []
+        # The tables of the C struct; membrane m owns [offset[m], offset[m + 1]) of the index.
+        self._membrane_offset = np.zeros(1, dtype=np.int64)
+        self._membrane_index = np.zeros(0, dtype=np.int64)
+        self._membrane_value = np.zeros(0, dtype=self.dtype)
+
+    def _attach_membrane(
+        self, faces: MembraneFaces, driver: MembraneDriver, index: np.ndarray
+    ) -> int:
+        """Check a membrane, and add its cells or faces to the C tables."""
+        # The checks and the bookkeeping are the reference's own code: it reads the grid, medium,
+        # dt, mask and membrane list, which this object has under the same names.
+        number = AcousticFDTD.add_membrane(self, faces, driver)
+        self._membrane_index = np.append(self._membrane_index, index)
+        self._membrane_offset = np.append(self._membrane_offset, self._membrane_index.size)
+        self._membrane_value = np.append(self._membrane_value, self.dtype.type(0.0))
+        return number
+
+    def recorded_membrane(self, membrane: int) -> MembraneRecord:
+        """Force, velocity and driver channels of a membrane, one sample per step."""
+        return AcousticFDTD.recorded_membrane(self, membrane)
+
+    def _kernel_value(self, membrane: int, velocity: float) -> float | np.floating:
+        """What the kernel needs to know of a membrane's new velocity."""
+        raise NotImplementedError
+
+    def _advance(self, kernel: Callable[[int, int], None], n_steps: int) -> None:
+        """Run ``kernel(first, last)`` over a chunk, in one call or step by step with a membrane."""
+        if not self._membranes:
+            kernel(0, n_steps)
+            return
+        for step in range(n_steps):
+            p = self.p.reshape(-1)
+            for number, (faces, driver, samples) in enumerate(self._membranes):
+                force = membrane_force(p, faces)
+                velocity = float(driver.step(force))
+                self._membrane_value[number] = self._kernel_value(number, velocity)
+                record = getattr(driver, "record", None)
+                samples.append((force, velocity, dict(record()) if record is not None else {}))
+            kernel(step, step + 1)
+
+
+class CAcousticFDTD(_MembraneHost):
     """The staggered scheme with its time loop compiled, fused into two sweeps per step.
 
     Same physics and same state pairing as :class:`~ac_fdtd.scheme.AcousticFDTD`; the fields are
@@ -382,6 +465,10 @@ class CAcousticFDTD:
 
     The one API difference is that :meth:`run` is the unit of work rather than ``step``: the
     whole loop happens inside C, which is the entire point. A single step is ``run(1)``.
+
+    Rigid obstacles (``rigid_cells``) and membranes (:meth:`add_membrane`) are the reference's. In
+    fp64 the result is bit-identical to it, except with an absorbing layer or air absorption, whose
+    products and sums the kernel groups differently: those agree to round-off.
     """
 
     def __init__(
@@ -393,6 +480,7 @@ class CAcousticFDTD:
         walls: WallAdmittances | None = None,
         absorbing_layer: AbsorbingLayer | None = None,
         air_absorption: AirAbsorption | None = None,
+        rigid_cells: np.ndarray | None = None,
     ) -> None:
         if not 0.0 < courant <= 1.0:
             raise ValueError(f"courant must be in (0, 1], got {courant}")
@@ -453,6 +541,20 @@ class CAcousticFDTD:
             self._cell = [pressure_factors[axis].astype(self.dtype) for axis in range(3)]
             self._face = [velocity_factors[axis][axis].astype(self.dtype) for axis in range(3)]
 
+        self._rigid_cells: np.ndarray | None = None
+        # Placeholders, never read: they only keep the struct pointers valid.
+        self._open, self._p_keep = [np.ones(1, dtype=np.uint8)] * 3, np.ones(1, dtype=np.uint8)
+        if rigid_cells is not None:
+            rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
+            if rigid.shape != grid.shape:
+                raise ValueError(
+                    f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
+                )
+            self._rigid_cells = rigid
+            self._open, self._p_keep = _solid_masks(rigid)
+        self._init_membranes()
+        self._membrane_axis = np.zeros(0, dtype=np.int32)
+
         self._source_index = np.zeros(0, dtype=np.int64)
         self._source_signal = np.zeros((0, 0), dtype=self.dtype)
         self._receiver_index = np.zeros(0, dtype=np.int64)
@@ -497,6 +599,16 @@ class CAcousticFDTD:
         self._source_index = np.append(self._source_index, flat)
         self._source_signal = padded
 
+    def add_membrane(self, faces: MembraneFaces, driver: MembraneDriver) -> int:
+        """As :meth:`ac_fdtd.scheme.AcousticFDTD.add_membrane`, above all in this: **the driver must
+        have been built with** ``dt=solver.dt``."""
+        number = self._attach_membrane(faces, driver, faces.faces)
+        self._membrane_axis = np.append(self._membrane_axis, np.int32(faces.axis))
+        return number
+
+    def _kernel_value(self, membrane: int, velocity: float) -> float:
+        return self._membranes[membrane][0].normal_sign * velocity
+
     def add_pressure_receiver(self, point: tuple[float, float, float]) -> int:
         flat = int(np.ravel_multi_index(self.grid.cell_index(point), self.grid.shape))
         self._receiver_index = np.append(self._receiver_index, flat)
@@ -517,7 +629,7 @@ class CAcousticFDTD:
         return array.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
 
     def run(self, n_steps: int) -> None:
-        """Advance ``n_steps`` inside the compiled loop."""
+        """Advance ``n_steps`` inside the compiled loop, or one by one with a membrane."""
         if n_steps <= 0:
             return
 
@@ -565,38 +677,36 @@ class CAcousticFDTD:
             source_signal=self._pointer(self._source_signal),
             receiver_index=self._indices(self._receiver_index),
             recording=self._pointer(recording),
+            x_open=self._open[0].ctypes.data_as(_MASK_POINTER),
+            y_open=self._open[1].ctypes.data_as(_MASK_POINTER),
+            z_open=self._open[2].ctypes.data_as(_MASK_POINTER),
+            p_keep=self._p_keep.ctypes.data_as(_MASK_POINTER),
+            has_rigid=int(self._rigid_cells is not None),
+            n_membranes=len(self._membranes),
+            membrane_offset=self._indices(self._membrane_offset),
+            membrane_index=self._indices(self._membrane_index),
+            membrane_axis=self._membrane_axis.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            membrane_value=self._pointer(self._membrane_value),
         )
+        start = self.step_index
 
-        self._library.acfdtd_run(ctypes.byref(state), ctypes.c_int64(self.step_index))
-        self.step_index += n_steps
-        if self._receiver_index.size:
-            self._recordings.append(recording)
+        def kernel(first: int, last: int) -> None:
+            self._library.acfdtd_run(ctypes.byref(state), start, first, last)
+            self.step_index = start + last
+
+        try:
+            self._advance(kernel, n_steps)
+        finally:
+            # A driver may raise: what was recorded up to there is kept, and only that.
+            if self._receiver_index.size:
+                self._recordings.append(recording[:, : self.step_index - start])
 
     def step(self) -> None:
         self.run(1)
 
     def energy(self) -> float:
         """Total acoustic energy, in joules, for the stored ``(p^n, v^{n-1/2})`` pairing."""
-        medium = self.medium
-        cell_volume = self.grid.dx**3
-
-        potential = float(np.dot(self.p.ravel(), self.p.ravel())) / (
-            2.0 * medium.density * medium.sound_speed**2
-        )
-
-        kinetic = 0.0
-        coupling = 0.0
-        for axis in range(3):
-            component = self.velocity[axis]
-            flat = component.ravel()
-            kinetic += 0.5 * medium.density * float(np.dot(flat, flat))
-            upper = tuple(slice(1, None) if a == axis else slice(None) for a in range(3))
-            lower = tuple(slice(None, -1) if a == axis else slice(None) for a in range(3))
-            interior = tuple(slice(1, -1) if a == axis else slice(None) for a in range(3))
-            gradient = (self.p[upper] - self.p[lower]) / self.grid.dx
-            coupling += float(np.sum(component[interior] * gradient))
-
-        return cell_volume * (potential + kinetic - 0.5 * self.dt * coupling)
+        return AcousticFDTD.energy(self)
 
 
 class CAcousticFDTD2D:
@@ -901,7 +1011,7 @@ class CAcousticFDTD2D:
         return cell_area * (potential + kinetic - 0.5 * self.dt * coupling)
 
 
-class CScalarFDTD:
+class CScalarFDTD(_MembraneHost):
     """The pressure-only variant: the same scheme with velocity eliminated.
 
     Two cell-sized arrays instead of four, and three array touches per cell per step instead of
@@ -923,6 +1033,8 @@ class CScalarFDTD:
     velocity and memory fields stored per lined wall in slabs of the shell only (see
     :meth:`_setup_cpml`), so the interior is still two arrays. A shell selects the exact sweep.
     The relaxation states (air absorption) are not compiled here.
+
+    Membranes (:meth:`add_membrane`) are the reference's too, bit-identical in fp64.
 
     Soft volume sources and pressure and velocity receivers follow the reference too, with the same
     signatures. Their tables are handed to C once per :meth:`run` chunk and the recordings of
@@ -975,32 +1087,27 @@ class CScalarFDTD:
         self._wall_a = coefficient.astype(self.dtype)
 
         # Rigid obstacles as the reference builds them: per axis, a face is open iff neither of its
-        # cells is solid, as 0/1 in the working dtype the C Laplacian multiplies by. A mask with no
+        # cells is solid, as the 0/1 factors the C Laplacian multiplies by. A mask with no
         # solid cell is no mask (multiplying by 1 changes nothing), which keeps the fast rigid sweep
         # for it; the one-element placeholders only keep the struct pointers valid.
         placeholder = np.ones(1, dtype=np.uint8)
         self._open = [placeholder, placeholder, placeholder]
         self._p_keep = placeholder
         self._has_rigid = False
-        self._rigid: np.ndarray | None = None
+        self._rigid_cells: np.ndarray | None = None
         if rigid_cells is not None:
             rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
             if rigid.shape != grid.shape:
                 raise ValueError(
                     f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
                 )
-            self._rigid = rigid
+            self._rigid_cells = rigid
             if rigid.any():
                 self._has_rigid = True
-                self._open = []
-                for axis in range(3):
-                    lower = tuple(slice(None, -1) if a == axis else slice(None) for a in range(3))
-                    upper = tuple(slice(1, None) if a == axis else slice(None) for a in range(3))
-                    self._open.append(
-                        np.ascontiguousarray(~(rigid[lower] | rigid[upper]), dtype=np.uint8)
-                    )
-                self._p_keep = np.ascontiguousarray(~rigid, dtype=np.uint8)
+                self._open, self._p_keep = _solid_masks(rigid)
 
+        # Flat indices of the solids that absorb, kept so that add_membrane can refuse them.
+        self._absorbing_solids = np.empty(0, dtype=np.int64)
         # Before _setup_cpml, which drops the shell's cells from the wall table: the obstacle faces
         # joined there are dropped with them, as the reference drops them.
         if obstacle_admittance is not None:
@@ -1023,6 +1130,16 @@ class CScalarFDTD:
         self._src_coef = self.dtype.type(medium.density * medium.sound_speed**2 * self.dt)
         self._vel_coef = self.dt / (medium.density * grid.dx)
 
+        self._init_membranes()
+        # 1 + a of each cell in the table, negative behind the membrane.
+        self._membrane_divisor = np.zeros(0, dtype=self.dtype)
+        self._membrane_velocity: list[np.floating] = []  # u^{n-1/2}, the one velocity stored
+        # (axis, flat face index) -> membrane number, for the velocity receivers.
+        self._membrane_of_face: dict[tuple[int, int], int] = {}
+        self._membrane_coefficient = self.dtype.type(
+            medium.density * medium.sound_speed**2 * self.dt / grid.dx
+        )
+
         self._sources: list[tuple[int, np.ndarray]] = []
         self._receivers: list[int] = []
         self._recordings: list[np.ndarray] = []
@@ -1030,6 +1147,7 @@ class CScalarFDTD:
         # The running value v^{n-1/2} of each is carried across chunks in fp64, as the reference
         # carries it.
         self._velocity_probes: list[tuple[int, int]] = []
+        self._velocity_faces: list[tuple[int, int]] = []  # (axis, flat face index) of each
         self._velocity_running = np.zeros(0)
         self._velocity_recordings: list[np.ndarray] = []
 
@@ -1054,7 +1172,7 @@ class CScalarFDTD:
         end. Runs before ``_setup_cpml`` so the shell filter sees the merged table.
         """
         grid = self.grid
-        rigid = self._rigid
+        rigid = self._rigid_cells
         assert rigid is not None
         xi = np.asarray(obstacle_admittance, dtype=np.float64)
         if xi.shape != grid.shape:
@@ -1064,6 +1182,8 @@ class CScalarFDTD:
         solid_xi = xi[rigid]
         if not np.all(np.isfinite(solid_xi)) or np.any(solid_xi < 0.0):
             raise ValueError("obstacle_admittance must be finite and >= 0 at every solid cell")
+
+        self._absorbing_solids = np.flatnonzero(rigid & (xi > 0.0))
 
         # Fluid-cell values are masked out first and solid-solid faces land on solid cells, which
         # are zeroed, so neither ever counts.
@@ -1162,17 +1282,27 @@ class CScalarFDTD:
         ]
 
         # As in the reference, the impedance-wall correction applies to interior wall cells only.
-        # Membership is tested on the coordinates: a grid-sized shell mask is what this avoids.
-        if self._wall_index.size:
-            coordinates = np.unravel_index(self._wall_index, shape)
-            in_shell = np.zeros(self._wall_index.size, dtype=bool)
-            for axis, (low, high) in enumerate(lined):
-                if low:
-                    in_shell |= coordinates[axis] < thickness
-                if high:
-                    in_shell |= coordinates[axis] >= shape[axis] - thickness
-            self._wall_index = np.ascontiguousarray(self._wall_index[~in_shell])
-            self._wall_a = self._wall_a[~in_shell]
+        keep = ~self._in_shell(self._wall_index)
+        self._wall_index = np.ascontiguousarray(self._wall_index[keep])
+        self._wall_a = self._wall_a[keep]
+
+    def _in_shell(self, cells: np.ndarray) -> np.ndarray:
+        """Which of these cells (flat indices) are in the absorbing shell.
+
+        Tested on the coordinates: a grid-sized shell mask is what this class avoids.
+        """
+        inside = np.zeros(cells.size, dtype=bool)
+        boundary = self.absorbing_boundary
+        if boundary is None or not cells.size:
+            return inside
+        shape = self.grid.shape
+        for axis, along in enumerate(np.unravel_index(cells, shape)):
+            low, high = boundary.has_axis(axis)
+            if low:
+                inside |= along < boundary.thickness
+            if high:
+                inside |= along >= shape[axis] - boundary.thickness
+        return inside
 
     def _flat(self, cell: tuple[int, ...]) -> int:
         return (cell[0] * self.grid.ny + cell[1]) * self.grid.nz + cell[2]
@@ -1182,6 +1312,38 @@ class CScalarFDTD:
         cell = self.grid.cell_index(point)
         self._sources.append((self._flat(cell), np.asarray(signal, dtype=self.dtype)))
 
+    def add_membrane(self, faces: MembraneFaces, driver: MembraneDriver) -> int:
+        """As :meth:`ac_fdtd.scalar.ScalarFDTD.add_membrane`, with the same refusals, above all
+        this: **the driver must have been built with** ``dt=solver.dt``."""
+        if faces.shape == self.grid.shape:  # another shape is refused below
+            stride = math.prod(self.grid.shape[faces.axis + 1 :]) * faces.normal_sign
+            plug = np.concatenate([faces.front - stride, faces.back + stride])
+            if self._in_shell(np.concatenate([faces.front, faces.back, plug])).any():
+                raise ValueError("a membrane bordering the absorbing shell is not supported")
+            if np.intersect1d(plug, self._absorbing_solids).size:
+                raise ValueError("the cells of a membrane must have a zero obstacle_admittance")
+        cells = np.concatenate([faces.front, faces.back])
+        number = self._attach_membrane(faces, driver, cells)
+
+        divisor = np.ones(cells.size, dtype=self.dtype)
+        for part in (slice(None, faces.front.size), slice(faces.front.size, None)):
+            # In two parts: a cell between two leaves of a plug is in both.
+            _, here, there = np.intersect1d(cells[part], self._wall_index, return_indices=True)
+            divisor[part][here] += self._wall_a[there]
+        divisor[faces.front.size :] *= -1.0
+        self._membrane_divisor = np.append(self._membrane_divisor, divisor)
+        self._membrane_velocity.append(self.dtype.type(0.0))
+        for face in faces.faces:
+            self._membrane_of_face[faces.axis, int(face)] = number
+        return number
+
+    def _kernel_value(self, membrane: int, velocity: float) -> np.floating:
+        """``K (u^{n+1/2} - u^{n-1/2})``, rounded as the reference rounds it."""
+        new = self.dtype.type(velocity)
+        change = new - self._membrane_velocity[membrane]
+        self._membrane_velocity[membrane] = new
+        return self._membrane_coefficient * change
+
     def add_pressure_receiver(self, point: tuple[float, float, float]) -> int:
         self._receivers.append(self._flat(self.grid.cell_index(point)))
         return len(self._receivers) - 1
@@ -1189,16 +1351,18 @@ class CScalarFDTD:
     def add_velocity_receiver(self, point: tuple[float, float, float], axis: int) -> int:
         """``v^{n-1/2}`` on the lower face of ``point`` along ``axis``, rebuilt from the two cells
         as :meth:`ac_fdtd.scalar.ScalarFDTD.add_velocity_receiver` does; zero on a lower
-        wall and on a face of a solid cell."""
+        wall and on a face of a solid cell, and the membrane's own velocity on its faces."""
         cell = self.grid.cell_index(point)
         lower = -1  # the kernel records 0 for it
         if cell[axis] > 0:
             below = list(cell)
             below[axis] -= 1
-            rigid = self._rigid
+            rigid = self._rigid_cells
             if rigid is None or not (rigid[cell] or rigid[tuple(below)]):
                 lower = self._flat(tuple(below))
         self._velocity_probes.append((self._flat(cell), lower))
+        face = int(np.ravel_multi_index(cell, self.grid.velocity_shape(axis)))
+        self._velocity_faces.append((axis, face))
         self._velocity_running = np.append(self._velocity_running, 0.0)
         return len(self._velocity_probes) - 1
 
@@ -1292,6 +1456,11 @@ class CScalarFDTD:
             z_open=self._open[2].ctypes.data_as(_MASK_POINTER),
             p_keep=self._p_keep.ctypes.data_as(_MASK_POINTER),
             has_rigid=int(self._has_rigid),
+            n_membranes=len(self._membranes),
+            membrane_offset=self._membrane_offset.ctypes.data_as(index_pointer),
+            membrane_index=self._membrane_index.ctypes.data_as(index_pointer),
+            membrane_divisor=self._membrane_divisor.ctypes.data_as(real_pointer),
+            membrane_value=self._membrane_value.ctypes.data_as(real_pointer),
             n_cpml_regions=self._cpml_region.size // _CPML_COLUMNS_3D,
             cpml_region=self._cpml_region.ctypes.data_as(index_pointer),
             cpml_velocity_units=self._cpml_units[0],
@@ -1306,28 +1475,45 @@ class CScalarFDTD:
             setattr(state, name, array.ctypes.data_as(real_pointer))
         for name, array in zip(_CPML_FIELD_NAMES_3D, self._cpml_fields, strict=False):
             setattr(state, name, array.ctypes.data_as(real_pointer))
-        self._library.acfdtd_scalar_run(ctypes.byref(state))
-        self.step_index += n_steps
-        self._newest ^= n_steps & 1
-        if self._receivers:
-            self._recordings.append(recording)
-        if self._velocity_probes:
-            self._integrate_velocity(velocity_difference)
+        start = self.step_index
 
-    def _integrate_velocity(self, difference: np.ndarray) -> None:
+        def kernel(first: int, last: int) -> None:
+            self._library.acfdtd_scalar_run(ctypes.byref(state), first, last)
+            self.step_index = start + last
+            self._newest ^= (last - first) & 1
+
+        try:
+            self._advance(kernel, n_steps)
+        finally:
+            # A driver may raise: what was recorded up to there is kept, and only that.
+            done = self.step_index - start
+            if self._receivers:
+                self._recordings.append(recording[:, :done])
+            if self._velocity_probes and done:
+                self._integrate_velocity(velocity_difference[:, :done], start)
+
+    def _integrate_velocity(self, difference: np.ndarray, start: int) -> None:
         """The reference's running sum ``v <- v - (dt / (rho dx)) d``, a chunk at a time.
 
         Each sample is ``v`` before the step's increment, so the row is the cumulative sum of
         ``[v, -c d_0, -c d_1, ...]`` without its last element, which is the new running value.
         ``cumsum`` adds strictly left to right in fp64, and ``v - x`` equals ``v + (-x)`` exactly,
         so this is the reference's sequence of roundings. A probe on a lower wall has ``d = 0``
-        and stays at zero.
+        and stays at zero, and so does one on a membrane, whose row is then its ``u^{n-1/2}``.
         """
         n_steps = difference.shape[1]
         terms = np.empty((difference.shape[0], n_steps + 1))
         terms[:, 0] = self._velocity_running
         terms[:, 1:] = -(self._vel_coef * difference.astype(np.float64))
         sums = np.cumsum(terms, axis=1)
+        for row, face in enumerate(self._velocity_faces):
+            number = self._membrane_of_face.get(face)
+            if number is not None:
+                faces, _, samples = self._membranes[number]
+                # Its record holds u^{n+1/2} at index n, from step 0; at rest before that.
+                past = samples[max(start - 1, 0) : start + n_steps - 1]
+                history = [0.0] * (start == 0) + [velocity for _, velocity, _ in past]
+                sums[row, :n_steps] = faces.normal_sign * np.array(history, dtype=self.dtype)
         self._velocity_recordings.append(sums[:, :n_steps])
         self._velocity_running = sums[:, n_steps].copy()
 

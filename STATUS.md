@@ -17,7 +17,7 @@ and when; this file is the current picture and gets rewritten.
 | Walls | Rigid, locally reacting real admittance, impedance-matched; from an absorption coefficient or directly |
 | Free field | Graded matched absorbing layer, any subset of the six faces |
 | Air | ISO 9613-1: classical + O₂ + N₂ relaxation, from temperature / humidity / pressure |
-| Membrane | A rigid piston through a wall of either 3D NumPy reference (p–v, pressure-only), prescribed or coupled to a driver model (`add_membrane`); the driver must be built with `dt=solver.dt` |
+| Membrane | A rigid piston through a wall of either 3D scheme (p–v, pressure-only), NumPy or C, prescribed or coupled to a driver model (`add_membrane`); the driver must be built with `dt=solver.dt` |
 | Sources | Band-limited impulse, Gaussian pulse, soft volume source, deconvolution; prescribed (hard) pressure/velocity sources with a time window (`add_prescribed_source`, reference backend) |
 | Receivers | Pressure probes on all backends; velocity probes on the reference |
 | Analysis | Schroeder decay, TR20/TR30, EDT, C50, octave bands, Sabine/Eyring, Schroeder frequency |
@@ -120,8 +120,8 @@ records them again with `uv run python tests/golden/golden_cases.py`. Done once:
 cases, when solid cells inside the CPML shell became rigid (they acted as a p = 0 surface).
 
 **Rigid obstacles (3D p–v).** `AcousticFDTD(rigid_cells=…)` is the 2D mask below with one more axis:
-energy exact, equal to `ScalarFDTD` with the same mask to round-off. NumPy only: the 3D C and Torch
-p–v backends do not take it yet.
+energy exact, equal to `ScalarFDTD` with the same mask to round-off. `CAcousticFDTD(rigid_cells=…)` takes it too, bit-identical in fp64 (to round-off with a
+layer or air absorption, as without a mask). The Torch backend does not yet.
 
 **Memory of a mask.** The masks built from `rigid_cells` take one byte per face or cell in every
 backend: about 3 bytes per cell in the 3D NumPy schemes and 4 in the C scalar kernel (32 before, in
@@ -153,7 +153,10 @@ solver.recorded_membrane(number).velocity
   differs, so not to the bit). It works in an open field (CPML), as long as the membrane does not
   touch the absorbing shell. Refused there: air absorption, and an `obstacle_admittance` on the
   membrane's own cells.
-- NumPy only, no C or Torch yet. The force always comes from both sides, so a driver that models its own rear box
+- `CAcousticFDTD` and `CScalarFDTD` take the same call and give the same bits as their reference in
+  fp64 (`tests/test_c_backend_membrane.py`). The driver stays in Python, so the kernel returns after
+  every step: about 10 µs per step, plus the driver's own time, which can dominate on a small grid.
+- No Torch yet. The force always comes from both sides, so a driver that models its own rear box
   must not be used: mesh the box.
 
 **Rigid obstacles (2D).** `AcousticFDTD2D` takes `rigid_cells`, a boolean mask of solid cells. Each
