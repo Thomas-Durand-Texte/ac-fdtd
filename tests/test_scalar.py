@@ -101,8 +101,11 @@ def test_rigid_obstacle_stays_solid_and_stable():
 
 
 def test_open_boundary_absorbs_into_the_corners():
+    # The size and the step count are chosen for the limit below: after 350 steps -90 dB is left,
+    # against -68 dB with a 5-cell layer or with one face left rigid. A longer run hides the
+    # difference, since a poor layer absorbs a little more at every pass.
     thickness = 16
-    n = 70 + 2 * thickness
+    n = 40 + 2 * thickness
     grid = Grid.from_lengths((n * 0.02, n * 0.02, n * 0.02), 0.02)
     sim = ScalarFDTD(grid, absorbing_boundary=AbsorbingBoundary.open_field(thickness, 1200.0))
     # a true zero-mean Ricker: a volume source must inject no net volume, or the leftover DC is a
@@ -112,16 +115,15 @@ def test_open_boundary_absorbs_into_the_corners():
     sim.add_volume_source(
         tuple(length / 2 for length in grid.lengths), (1.0 - 2.0 * a) * np.exp(-a)
     )
-    interior = np.zeros(grid.shape, dtype=bool)
-    interior[thickness:-thickness, thickness:-thickness, thickness:-thickness] = True
+    interior = (slice(thickness, -thickness),) * 3
     peak = 0.0
-    for _ in range(900):
+    for _ in range(350):
         sim.step()
         rms = np.sqrt(np.mean(sim.p[interior] ** 2))
         peak = max(peak, rms)
     final = np.sqrt(np.mean(sim.p[interior] ** 2))
     assert np.isfinite(peak) and peak > 0
-    assert 20.0 * np.log10(final / peak) < -45.0
+    assert 20.0 * np.log10(final / peak) < -80.0
 
 
 def test_closed_room_keeps_two_arrays_and_no_velocity():
