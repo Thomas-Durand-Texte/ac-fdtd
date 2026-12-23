@@ -1,0 +1,663 @@
+{
+ "platform": {
+  "system": "Darwin",
+  "machine": "arm64",
+  "numpy": "2.5.2"
+ },
+ "cases": {
+  "AcousticFDTD-rigid": {
+   "recorded_pressure": {
+    "sha256": "0f597ec75fc8ab9d603fadaae033497d55688c6675a26f41f173d35f1e19628c",
+    "rms": 100.9522077306305,
+    "peak": 322.20117729102776
+   },
+   "p": {
+    "sha256": "2de42521414c190bde8f4a653c20e17cdf611910c480c55e456072f107ce331f",
+    "rms": 72.36405007671996,
+    "peak": 380.7795888395235
+   },
+   "velocity_0": {
+    "sha256": "2abf26f60372134b88ac9ce8a8140479c1d14ddc74e05fa3315ec4aaf7a1dfb3",
+    "rms": 0.09947453278262877,
+    "peak": 0.4335165000405885
+   },
+   "velocity_1": {
+    "sha256": "678752bed2652b1248e349c8c41aea8fa6f429c1d1947cf5cb0a0b13ba4c603d",
+    "rms": 0.10048007368082848,
+    "peak": 0.5074856562280659
+   },
+   "velocity_2": {
+    "sha256": "fbabd4a1a1040bc2f3292c5dc18ce91d7809527e00db436f685db3e95fad3996",
+    "rms": 0.10067011635098497,
+    "peak": 0.5067832544559929
+   }
+  },
+  "AcousticFDTD-rigid-fp32": {
+   "recorded_pressure": {
+    "sha256": "acbf7ee736d44b190cd450b93310174bd58e3e35e6a0ac54db1363bb3877ff3c",
+    "rms": 100.95221231099623,
+    "peak": 322.2012023925781
+   },
+   "p": {
+    "sha256": "4057e4c9259f37993bd3e7fd1a765e77d3888653ed9f35025e4d52b44b679d13",
+    "rms": 72.36404174173455,
+    "peak": 380.7796936035156
+   },
+   "velocity_0": {
+    "sha256": "56a0944dbe4b41f038858701fc8629f88726ceb015e2af6dc3df4f41efc34e29",
+    "rms": 0.09947453524766174,
+    "peak": 0.4335164427757263
+   },
+   "velocity_1": {
+    "sha256": "c1a0f889b18679f61b40f6cb3289c5e7c5226ee0ca973c1a09c2e5d788d08663",
+    "rms": 0.1004800690982443,
+    "peak": 0.5074853301048279
+   },
+   "velocity_2": {
+    "sha256": "8e08fa407b231ca461d4316592e800e231bcacd3807c8f3739c17bcee33f8050",
+    "rms": 0.10067011402934614,
+    "peak": 0.5067833662033081
+   }
+  },
+  "AcousticFDTD-walls": {
+   "recorded_pressure": {
+    "sha256": "8486ac989caf88675be8af5dc33b5fa2d46ef19a10acb26bfc9bcd5160acc99c",
+    "rms": 92.56148134536339,
+    "peak": 322.20117729102776
+   },
+   "p": {
+    "sha256": "62adfa74ea02d2f77c2fc4171d75f7795da6afbc9ba7a814e5449b274c2a6a28",
+    "rms": 42.087032600053796,
+    "peak": 210.40937106538445
+   },
+   "velocity_0": {
+    "sha256": "1752db5017697b85f04025602b8b33bc797ac98808947ddd354aef74c2decf6a",
+    "rms": 0.05706736518804754,
+    "peak": 0.27577887233170795
+   },
+   "velocity_1": {
+    "sha256": "57a314f1d9cf40be31b0a38309b829433d26ad01578346790a97c909ced1bd6f",
+    "rms": 0.05720104657900653,
+    "peak": 0.28209360922549814
+   },
+   "velocity_2": {
+    "sha256": "5dcf965f77a0faba675c3a092daf568f08e798bf8d26d4bf724487035a8e841d",
+    "rms": 0.05899606187381298,
+    "peak": 0.2778850051421901
+   }
+  },
+  "AcousticFDTD-layer": {
+   "recorded_pressure": {
+    "sha256": "2bac8317e571fc436c999a678e9deb05166549f5b7c048e4290579aed182d6da",
+    "rms": 87.24161374976117,
+    "peak": 308.4998749061769
+   },
+   "p": {
+    "sha256": "ba6319a7040fb7b7453fa96a68a1d08f7ba402db41899d6816d83ae6ccca421f",
+    "rms": 13.630751627299896,
+    "peak": 110.3317587884909
+   },
+   "velocity_0": {
+    "sha256": "9d7e2f2f60b77fe1e4c61c3d3e27429377189721166f17d43b7a2937bd8e4654",
+    "rms": 0.01615644394316653,
+    "peak": 0.13384667488669583
+   },
+   "velocity_1": {
+    "sha256": "f817ea096c5ea9dc305c5da0f20746a984fa0d008d6e903c82a4c4c7817d4177",
+    "rms": 0.015570154382003754,
+    "peak": 0.1308609464843251
+   },
+   "velocity_2": {
+    "sha256": "e7fbfe2dbf6020335ca1ca73724bdd59e58538157d5255ca91e5e230dc9b357a",
+    "rms": 0.015855414457711468,
+    "peak": 0.13252257723454094
+   }
+  },
+  "AcousticFDTD-walls-air": {
+   "recorded_pressure": {
+    "sha256": "d627a7d216d5922c5c7e1971f397b0e8a7c008a665c98ea92826baa103ef115c",
+    "rms": 92.52383311481539,
+    "peak": 321.554328273756
+   },
+   "p": {
+    "sha256": "3f9e6b3ca49c6e0d9b869db188729a9e24a38bc715a89a6913069220d7342f50",
+    "rms": 41.07631384907798,
+    "peak": 214.5253407759414
+   },
+   "velocity_0": {
+    "sha256": "64344b839dc9f22ef64f17c2a2efd7c4f89c71345ee26f65c705cda1d052a7bf",
+    "rms": 0.056079701660469036,
+    "peak": 0.2879730591098844
+   },
+   "velocity_1": {
+    "sha256": "dfec68b1dbb38590a24508dcfb8d286775763d045fe4b251580ea63a2583825b",
+    "rms": 0.056133854114564494,
+    "peak": 0.28921657531221356
+   },
+   "velocity_2": {
+    "sha256": "6efc9e4f0f196358beae835019177f17d02f5b4940e6dec040a9921e749803ee",
+    "rms": 0.05804901075809128,
+    "peak": 0.28523783436082184
+   }
+  },
+  "AcousticFDTD-prescribed-velocity": {
+   "recorded_pressure": {
+    "sha256": "4d1e90acf6ec56d63431beb49ee4a0a5abb536282efc22ba36d69d28d16b2c9a",
+    "rms": 93.03198512085955,
+    "peak": 322.20117729102776
+   },
+   "p": {
+    "sha256": "ffdf14cbb434c76664efe05c2a116ae212ac3c79f425aa49678f5a031dfa5ef1",
+    "rms": 43.14111392301156,
+    "peak": 204.87131611097857
+   },
+   "velocity_0": {
+    "sha256": "84c7374f5e55bc928beb8b0c305c02f455c1a2986e165b482ba75e4add227e1d",
+    "rms": 0.05904939181582678,
+    "peak": 0.27703138953344053
+   },
+   "velocity_1": {
+    "sha256": "c8af357923064d0af73e23b60cc7aa4a708cd3eeee16b1a3a47431203915cd01",
+    "rms": 0.05858452948873467,
+    "peak": 0.26740696594808905
+   },
+   "velocity_2": {
+    "sha256": "0545084d240b33731d964cd4f79c65984b9bbe78ebfd85c938cca15f36286aa0",
+    "rms": 0.0607171232740341,
+    "peak": 0.2673025382076029
+   }
+  },
+  "AcousticFDTD-prescribed-pressure": {
+   "recorded_pressure": {
+    "sha256": "15fc92a3995f1f1e7c4c14c13a6f66fc1bb3e1fee26e7387b552aab753a76cb3",
+    "rms": 101.43547597859614,
+    "peak": 322.20117729102776
+   },
+   "p": {
+    "sha256": "c07ece50d000e1219df38684dff33c4834cc0f23f8c31d5ae96eb2517f5b9b89",
+    "rms": 72.2831901189385,
+    "peak": 384.8433306860412
+   },
+   "velocity_0": {
+    "sha256": "7146ff668d0327ef26ab23e902516e1a0efe1c36c8bd7d00a36b350432b8276a",
+    "rms": 0.09938533203615144,
+    "peak": 0.42499485626574013
+   },
+   "velocity_1": {
+    "sha256": "451a1b7198dba2a34eb63eb5f6ba2ae9b1ea7b511c74a9e01519fcdb8a1bfeec",
+    "rms": 0.10032385379021236,
+    "peak": 0.5175212525213867
+   },
+   "velocity_2": {
+    "sha256": "6fa11004079ec0ec51e8d67b218c758ca1106aa44c21a44fc599709e2ac1cfe7",
+    "rms": 0.10055235531944234,
+    "peak": 0.5169647522934724
+   }
+  },
+  "ScalarFDTD-rigid": {
+   "recorded_pressure": {
+    "sha256": "cee7a7bfb1897ced4abcac4e3473dd66aa10522d0371dfd4f9460416f966753e",
+    "rms": 100.95220773063049,
+    "peak": 322.2011772910275
+   },
+   "p": {
+    "sha256": "c654e2f931bc63f9d7b8f25ca4eace999daf436470a9ae06b6de0cfdf6761789",
+    "rms": 72.36405007671954,
+    "peak": 380.77958883952886
+   },
+   "p_old": {
+    "sha256": "1ee8b526276635d02d3d8e694c421588ab08f821c0cd30b6419e6773787a267d",
+    "rms": 75.02988226983294,
+    "peak": 340.5479702524073
+   }
+  },
+  "ScalarFDTD-walls": {
+   "recorded_pressure": {
+    "sha256": "a547110966f5448677fd1c86095b169ff3e1f6741c44f4f37464491715705fc0",
+    "rms": 92.56148134536338,
+    "peak": 322.2011772910275
+   },
+   "p": {
+    "sha256": "b657717da0cd5175ea2fcf1bfbee309132d7996f41841d196b1f8c5af2eccccf",
+    "rms": 42.087032600053554,
+    "peak": 210.4093710653869
+   },
+   "p_old": {
+    "sha256": "f9d12382fa84e94c7047a3cf8112adb1106405e98f175410ea9fe85f3a47e2fe",
+    "rms": 43.47211598124964,
+    "peak": 179.14083259458675
+   }
+  },
+  "ScalarFDTD-walls-air": {
+   "recorded_pressure": {
+    "sha256": "d2db53c4a51f8b79aa210f30f7562660cf716e7d35834a1ae7e6f37a3a8e19eb",
+    "rms": 92.52383311481539,
+    "peak": 321.554328273756
+   },
+   "p": {
+    "sha256": "876ec7af413f14fe8169ce38eb7ada7f296bb624fa52f528faac738a76698260",
+    "rms": 41.076313849077984,
+    "peak": 214.5253407759414
+   },
+   "p_old": {
+    "sha256": "ea36685b00fc765e397cf59f95d33ca43c035572486719210c41a680e614580d",
+    "rms": 43.088373413673125,
+    "peak": 190.4184350557325
+   }
+  },
+  "ScalarFDTD-mask": {
+   "recorded_pressure": {
+    "sha256": "2172d8297f76a6ec801168db0ec35628ab16b4761091e4b076c8f5c1071ea8ff",
+    "rms": 89.60495935862996,
+    "peak": 338.84513248866006
+   },
+   "p": {
+    "sha256": "a970bc475f1346623b247fde87c50c80a2baf344a5cf4767f3fa0cd2948fc511",
+    "rms": 38.48857981187023,
+    "peak": 190.61610090212758
+   },
+   "p_old": {
+    "sha256": "f89a67d1bf797e4fae26883b7250ab6e85f6f22e36ad5bf1578ecef02a1834bb",
+    "rms": 39.492353328127564,
+    "peak": 201.43169089427977
+   }
+  },
+  "ScalarFDTD-mask-fp32": {
+   "recorded_pressure": {
+    "sha256": "7963053edf8495e387e8fb84e3826bc5b80bd6fd72838386942fbff6e41be95e",
+    "rms": 89.60495480098243,
+    "peak": 338.8450622558594
+   },
+   "p": {
+    "sha256": "777e84368f410f023f7d43f03074b10835ec919511385e9846a5d2f4d93c5104",
+    "rms": 38.48858858474796,
+    "peak": 190.6168212890625
+   },
+   "p_old": {
+    "sha256": "d3d709297e28f759af36c9d48b5dd69a340656c9199394de2435dc5b08527b7a",
+    "rms": 39.4923737526345,
+    "peak": 201.43179321289062
+   }
+  },
+  "ScalarFDTD-absorbing-mask": {
+   "recorded_pressure": {
+    "sha256": "2f2306014a3c8e884ac8de04841788b9b790371b2874aaa74c8a3d973e378e18",
+    "rms": 88.5424186908466,
+    "peak": 338.5172083220714
+   },
+   "p": {
+    "sha256": "4c134817a3ebaf9ebfca525ff294f448dfb91f1d5684ebb34230e8640e0e553a",
+    "rms": 34.14634029861605,
+    "peak": 172.58534393384838
+   },
+   "p_old": {
+    "sha256": "284e96e648aefed6ace5561e93bf43b09d265fd7a2bfa4064e4296c3dbf4d94e",
+    "rms": 35.22143332885848,
+    "peak": 177.75724624181635
+   }
+  },
+  "ScalarFDTD-mask-cpml": {
+   "recorded_pressure": {
+    "sha256": "f4e81c1817cd06a17b3a14baecc0dca0c45377d4384cdc680a7e1a614a724071",
+    "rms": 144.83996773421194,
+    "peak": 669.3319035255671
+   },
+   "p": {
+    "sha256": "65f85c6f71b51fcd3aa7b020a24fd8a7215f34ebd9225f06627062877cb956d2",
+    "rms": 29.246406392494876,
+    "peak": 254.32537354600123
+   },
+   "p_old": {
+    "sha256": "d49353adfedb22e37bbc0443da976d7b9620e202e81af7931e78e9f7970ef5e7",
+    "rms": 31.420152868374768,
+    "peak": 297.7499424932091
+   }
+  },
+  "ScalarFDTD-prescribed-pressure": {
+   "recorded_pressure": {
+    "sha256": "c7297c7c6e7949cdeb58e92a57f7f9f9840f42bef07c49241f00c1762f2c5c0e",
+    "rms": 101.46308708493453,
+    "peak": 322.2011772910275
+   },
+   "p": {
+    "sha256": "135d24ab43df75ae4910fce7ec7296069ff1860c8213f3f29ba51e7e0c980688",
+    "rms": 72.26623669005195,
+    "peak": 385.09556251585667
+   },
+   "p_old": {
+    "sha256": "fa65300650441d3752d382b4d1c3101945d768d1ff5f9b406817950d955291ec",
+    "rms": 74.93705250366628,
+    "peak": 345.10071785670135
+   }
+  },
+  "AcousticFDTD2D-rigid": {
+   "recorded_pressure": {
+    "sha256": "051c7b4da1015231eafcbcb52981df56fb22077b65a17a46c774d52d02c2731f",
+    "rms": 236.7342544807257,
+    "peak": 668.7302301865748
+   },
+   "p": {
+    "sha256": "55085ce5dba1a00a62ba8aa25645fbbfd5007aebb44e362814a04c1618002bd2",
+    "rms": 295.4333032542115,
+    "peak": 893.0551987771595
+   },
+   "velocity_0": {
+    "sha256": "25550ccc3b58321766f7b7778ff19e3c9e62ba4ff9b0b991e8efd04cf0a7d593",
+    "rms": 0.4591363811380483,
+    "peak": 1.510396362102831
+   },
+   "velocity_1": {
+    "sha256": "d16e72e9b3f303417545e77130cacc10021ac7f48051796eded361cd0695611e",
+    "rms": 0.44886819136065614,
+    "peak": 1.4648596610204057
+   }
+  },
+  "AcousticFDTD2D-rigid-fp32": {
+   "recorded_pressure": {
+    "sha256": "fc191918a9388376a33cfac750f14cc4baf51934ef3b3dc6a737f1de0547ab03",
+    "rms": 236.73424902104873,
+    "peak": 668.7303466796875
+   },
+   "p": {
+    "sha256": "abcd019c4ee1bb3d51d1f6ba47ac7b678dd34e08c5a1166a31b5ec002eb04de6",
+    "rms": 295.4332651388208,
+    "peak": 893.0552978515625
+   },
+   "velocity_0": {
+    "sha256": "fc050b3f9e1ca1ac6c05ad5238dc9cc47af4e8df51a5c28b418f5ae448c3a75c",
+    "rms": 0.459136319898704,
+    "peak": 1.510396122932434
+   },
+   "velocity_1": {
+    "sha256": "e8db3f15d9d4c757a7add0cf9a6b74ea4eced945041822d496de278ce968c6d6",
+    "rms": 0.4488681211593218,
+    "peak": 1.4648597240447998
+   }
+  },
+  "AcousticFDTD2D-walls": {
+   "recorded_pressure": {
+    "sha256": "da71093d44e5a14a118049c906cba9e18cfc4bb6270f6185afbd404dd96992db",
+    "rms": 214.2585151942167,
+    "peak": 667.8293224265273
+   },
+   "p": {
+    "sha256": "36c4f7b1fbd2cfe48edbf7ec73cd504102e612e1aeeef19ba49ee4140f1b8010",
+    "rms": 218.23225783403646,
+    "peak": 621.3583255055094
+   },
+   "velocity_0": {
+    "sha256": "cbf80991b8d519a73a54ef7400a9c915c1bd7470839e966fac5e76ab74d32e96",
+    "rms": 0.33977318835171705,
+    "peak": 1.0419760377447849
+   },
+   "velocity_1": {
+    "sha256": "ae6000b1301cfc62918d40ba714cfadaa4bb3ed5b19e13792658cdfdd6ffd1b9",
+    "rms": 0.34486338635800434,
+    "peak": 1.1092295596610942
+   }
+  },
+  "AcousticFDTD2D-layer": {
+   "recorded_pressure": {
+    "sha256": "0889fdaa2a3409d66d5d4f62ed913916abb06944cda589626a785d03b4eede0a",
+    "rms": 186.96899818543994,
+    "peak": 720.3099084518041
+   },
+   "p": {
+    "sha256": "5945d4aa1db191902f813da00c713ec5bb94e355f80d52be987ab228d5e629b3",
+    "rms": 114.9762436480161,
+    "peak": 379.7046759307069
+   },
+   "velocity_0": {
+    "sha256": "8087ca1a4e45ff4f949e6080d6701c691b730723f64cf8288ae2d5e5e8af8a0e",
+    "rms": 0.18260052091188095,
+    "peak": 0.6422805127409715
+   },
+   "velocity_1": {
+    "sha256": "cd262559bf7ac75954828daa32513248f13ff8e90d456527d72baf47b8747be8",
+    "rms": 0.17849603988627763,
+    "peak": 0.6463159369739315
+   }
+  },
+  "AcousticFDTD2D-walls-air": {
+   "recorded_pressure": {
+    "sha256": "a2ed4ea632012578bc2da9e93a7d0755fdae84b42737c1ac9827be84a26b724f",
+    "rms": 214.2913031383165,
+    "peak": 665.0100934337711
+   },
+   "p": {
+    "sha256": "2c68c8836c4cf5e45417bc024d70c78007e383dede26307459247f2fe1474cfd",
+    "rms": 223.5119698896137,
+    "peak": 649.7195378214801
+   },
+   "velocity_0": {
+    "sha256": "5e89f37116a05eea892b35c0a33f1acdc26955cbb710b725c47b7fc3067a2de5",
+    "rms": 0.3549166193248549,
+    "peak": 1.0605629632556017
+   },
+   "velocity_1": {
+    "sha256": "dc80028683b7493ce3b56ffb003c337f79e852c8e614dcba9fd640703ed45d1e",
+    "rms": 0.359608174986718,
+    "peak": 1.1535344664159244
+   }
+  },
+  "AcousticFDTD2D-prescribed-velocity": {
+   "recorded_pressure": {
+    "sha256": "25f801ca1759f1f6862d8cfeacae882cd28b9719ab53acc0bae92083c185f552",
+    "rms": 213.55431876521575,
+    "peak": 675.9211493899232
+   },
+   "p": {
+    "sha256": "0b1c2a364a99b0acbfc6f99c68b27164837ba10be8b617d087aded9413d18017",
+    "rms": 214.78529965558909,
+    "peak": 589.6322742157137
+   },
+   "velocity_0": {
+    "sha256": "425ae028049e5fbef5917ada219c8b724292877487d8b5c118dada02d522b3f0",
+    "rms": 0.33011578985466106,
+    "peak": 0.9084715496687417
+   },
+   "velocity_1": {
+    "sha256": "27de406e998a248a096b95d1ac9cba89b2cd9e2c0b1d5c5c88d4bd6bab343983",
+    "rms": 0.3306082227421499,
+    "peak": 0.8831226792578657
+   }
+  },
+  "AcousticFDTD2D-prescribed-pressure": {
+   "recorded_pressure": {
+    "sha256": "3faa6dd43a09f85de668c45b835bf7a0a831f7e4630a42353620600c433068f0",
+    "rms": 231.4342448230021,
+    "peak": 741.4201835602664
+   },
+   "p": {
+    "sha256": "23c73ca426423f22c835d3f40d33b4681cc46aa56823c00c742a49826f7f8030",
+    "rms": 284.9788595675923,
+    "peak": 779.4209522688628
+   },
+   "velocity_0": {
+    "sha256": "29e1a6077afb9410511da1b10e9bc7645e18f61ea05c3a0ce6a7bb7e9b2ee2e3",
+    "rms": 0.4354374696646761,
+    "peak": 1.3298223226056793
+   },
+   "velocity_1": {
+    "sha256": "9783e61761521fa130508795336ca27f8d63d3b5b0ec4a441416d6484b01bfd1",
+    "rms": 0.423919957579587,
+    "peak": 1.2799614543202416
+   }
+  },
+  "ScalarFDTD2D-rigid": {
+   "recorded_pressure": {
+    "sha256": "aa2f84eacf7dfae7298f156a99180933b15f7a630afc14c6ee048af2b04b65ef",
+    "rms": 236.73425448072572,
+    "peak": 668.7302301865784
+   },
+   "p": {
+    "sha256": "cdb0da2366461d059b4b330010f37bb2f386d22852eb41da3ade9a6bbcb98d8b",
+    "rms": 295.4333032542133,
+    "peak": 893.0551987771607
+   },
+   "p_old": {
+    "sha256": "0cc782f6d43e121e9fbb232a56109553850966dbbd42cc88711b95ec4ecafaed",
+    "rms": 252.0240671190461,
+    "peak": 980.7678519356964
+   }
+  },
+  "ScalarFDTD2D-walls": {
+   "recorded_pressure": {
+    "sha256": "1bccd911704d3f189dac2cff3eb6be65929f9104b8c517b9226041be39f072f3",
+    "rms": 214.25851519421684,
+    "peak": 667.8293224265274
+   },
+   "p": {
+    "sha256": "cb3473af946725a6f917004725ac0fa58e302e2fdc09c81b35efaa9845e58c4a",
+    "rms": 218.23225783403808,
+    "peak": 621.3583255055166
+   },
+   "p_old": {
+    "sha256": "c99d106960ceb54ea85be5c27d8653b54a4b8b1799211953703b768c55860413",
+    "rms": 187.42327742224856,
+    "peak": 584.699768690037
+   }
+  },
+  "ScalarFDTD2D-walls-air": {
+   "recorded_pressure": {
+    "sha256": "45dd9cc306a96ddb4240435f8c5d4c72a863975c2de682d26b9afa8f0747bd14",
+    "rms": 214.29130313831647,
+    "peak": 665.0100934337704
+   },
+   "p": {
+    "sha256": "fe0fe69a748f34dc215ffaf52be20491030d1e62923b868b6784c33644956a6f",
+    "rms": 223.51196988961405,
+    "peak": 649.7195378214813
+   },
+   "p_old": {
+    "sha256": "94b16e5a3c4e1e6a84e97b390f28073711d73e1eef3a9e1b59cb23ba5290fa47",
+    "rms": 198.76355256013264,
+    "peak": 571.4551467156091
+   }
+  },
+  "ScalarFDTD2D-mask": {
+   "recorded_pressure": {
+    "sha256": "3a390e030af44d19dbe5ba26134eab9f37635342218e31b5b79391858dbbb578",
+    "rms": 333.65967599199735,
+    "peak": 1178.5236925020026
+   },
+   "p": {
+    "sha256": "68c14e98c1f169cab2d00805abe1eb89758268671349836d7a05c75fe57d112e",
+    "rms": 239.05853054348336,
+    "peak": 874.6338876875566
+   },
+   "p_old": {
+    "sha256": "f517c62539982bb94c446e5187a4fbb4b51d1183814f9ea854bdbcfb92cf4709",
+    "rms": 210.3008150409969,
+    "peak": 673.9783141444127
+   }
+  },
+  "ScalarFDTD2D-mask-fp32": {
+   "recorded_pressure": {
+    "sha256": "a2328f079a97c534128b48c2e7ae234184f992d5bbe06a0099602cd77c86fa22",
+    "rms": 333.65968599802846,
+    "peak": 1178.5233154296875
+   },
+   "p": {
+    "sha256": "e05e804bce02370362856a9d881c9847baccd66f1b95e2fdb8e111b2c7964021",
+    "rms": 239.05852064389904,
+    "peak": 874.634521484375
+   },
+   "p_old": {
+    "sha256": "bc10754550df9d8d571a418622ab2df751ff436d0a472203db059f8a6bb0514e",
+    "rms": 210.30079588724917,
+    "peak": 673.9784545898438
+   }
+  },
+  "ScalarFDTD2D-absorbing-mask": {
+   "recorded_pressure": {
+    "sha256": "d56fac63dc942040963f21667a50f31e8ab3038cc3c7c37c671a1b5b1cbf70ab",
+    "rms": 298.3339543479018,
+    "peak": 1115.6086890855854
+   },
+   "p": {
+    "sha256": "9ad01ca763a7f6be148d640feabf3604b020d5367c0beb92b492de6130a71b6c",
+    "rms": 186.3336113646826,
+    "peak": 672.3696190291854
+   },
+   "p_old": {
+    "sha256": "df8df271995b648ed2be3972a69b5b3133be604ff2bbdabeabb0ee3b5534be53",
+    "rms": 168.08937027395004,
+    "peak": 525.6284546957854
+   }
+  },
+  "ScalarFDTD2D-mask-cpml": {
+   "recorded_pressure": {
+    "sha256": "4599f3f63f381dad8c8fe25abeb11c900369b5466cb5ce3a107c78732458bcfa",
+    "rms": 347.47543377765703,
+    "peak": 1870.5375366481308
+   },
+   "p": {
+    "sha256": "8127111146b41fc889a2bb401fccdce4d13a16cf690af8ac261de6b0d0e23d91",
+    "rms": 208.10702535077812,
+    "peak": 851.6625931554518
+   },
+   "p_old": {
+    "sha256": "bb7f7fe35532c5820b483d0a07050f46db6dc66096285186401152c9025c0344",
+    "rms": 187.29677566925602,
+    "peak": 1050.5821876088976
+   }
+  },
+  "ScalarFDTD2D-prescribed-pressure": {
+   "recorded_pressure": {
+    "sha256": "f67bc5b332510b9a34e50ab0b2890a67ece7da7ad85b14a270e9f6735041745e",
+    "rms": 230.8860071804323,
+    "peak": 719.7678585908945
+   },
+   "p": {
+    "sha256": "7a968a7d05b2f5ee45502f0ba528c5dc4b3b4ec6a2bab6b0b99acefe79f88c76",
+    "rms": 286.0626012126417,
+    "peak": 797.9793788957784
+   },
+   "p_old": {
+    "sha256": "be58a3af2fbcc0cb5742ed4044ba9069384bb4c6aeb44c4211518b3600647eb3",
+    "rms": 236.56173955604572,
+    "peak": 830.7440621831724
+   }
+  },
+  "AcousticFDTD2D-mask": {
+   "recorded_pressure": {
+    "sha256": "37cb509ebf50168b73acaa05f7d523b51d9f9608742060cc357de1273b454f4c",
+    "rms": 337.54331312267806,
+    "peak": 1185.0461714142687
+   },
+   "p": {
+    "sha256": "a37eb3aee9db61b1b4a1ebb152b567a2d838703d9d62041401aa4c37753fb9e8",
+    "rms": 237.5911597529469,
+    "peak": 886.0551894764072
+   },
+   "velocity_0": {
+    "sha256": "808c4d4a35b35fd7030800120f445e964934be9ec408c88a5da82ed39ee1b419",
+    "rms": 0.37832197338143125,
+    "peak": 1.4833324564673025
+   },
+   "velocity_1": {
+    "sha256": "92959a9ca3ecbfb56f3543672bd7fd2d4f589491eddc36a410e735fe1da71e8e",
+    "rms": 0.37991664535988673,
+    "peak": 1.4588413080905178
+   }
+  },
+  "ScalarFDTD2D-prescribed-velocity": {
+   "recorded_pressure": {
+    "sha256": "127efd4a98a8913ef8a003e7fc2312059a57be8d097d4fc5a8e8894c281a243b",
+    "rms": 337.54331312267726,
+    "peak": 1185.046171414277
+   },
+   "p": {
+    "sha256": "a14f7b8b2c544849a17fe06e879f4b8c07e8b61c6531f63932525f078802b4a8",
+    "rms": 237.59115975294748,
+    "peak": 886.0551894764094
+   },
+   "p_old": {
+    "sha256": "4af864febf91b3be3022cf096c1a47ea3fbb08e354074ebc46db726504279aff",
+    "rms": 208.81532379852794,
+    "peak": 650.3048933216995
+   }
+  }
+ }
+}
