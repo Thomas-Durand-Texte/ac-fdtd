@@ -241,7 +241,7 @@ def test_the_caps():
 
     def caps(limits=LIMITS, state=MACHINE, **scene_limits):
         scene = load_scene(_with(ROOM, limits=scene_limits))
-        return pytest.approx([c / GB for c in checks._memory_caps(scene, limits, state)])
+        return pytest.approx([c / GB for c in checks.memory_caps(scene, limits, state)])
 
     assert [38.4, 30.0] == caps()
     assert [38.4 - 5, 30.0 - 5] == caps(state=dataclasses.replace(MACHINE, in_flight=5 * GB))

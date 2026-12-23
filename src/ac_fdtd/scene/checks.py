@@ -82,6 +82,8 @@ class Code(StrEnum):
     POSITION = "E_POSITION"
     SIGNAL = "E_SIGNAL"
     DRIVER = "E_DRIVER"
+    BUSY = "E_BUSY"
+    NO_ROOM = "E_NO_ROOM"
     STAIRCASE = "W_STAIRCASE"
     RESERVE = "W_RESERVE"
     AVAILABLE = "W_AVAILABLE"
@@ -222,7 +224,7 @@ def check(
     if backend is None:
         return report(CheckStatus.INVALID)
 
-    hard_cap, reserve_cap = _memory_caps(scene, limits, machine)
+    hard_cap, reserve_cap = memory_caps(scene, limits, machine)
     # A dx that suits the walls may be sought among many. No need, if the coarsest is too fine.
     if cost.fewest_bytes(scene) > hard_cap:
         _refuse_memory(found, cost.fewest_bytes(scene), hard_cap, at_least=True)
@@ -248,15 +250,7 @@ def check(
 
     paths = _paths(scene)
     try:
-        built = build_geometry(
-            scene.domain.size_m,
-            dx,
-            [item.shape for item in scene.objects],
-            [speaker.membrane for speaker in scene.speakers],
-            scene.domain.cpml_cells,
-            cost.absorbing_sides(scene),
-            {item.shape.id: item.absorption for item in scene.objects},
-        )
+        built = build_scene_geometry(scene, dx)
     except GeometryError as error:
         for problem in error.problems:
             path, message = _locate(problem, paths)
@@ -272,6 +266,19 @@ def check(
         for number, speaker in enumerate(scene.speakers):
             _check_driver(scene, plan, built, speaker, f"speakers[{number}]", found)
     return report(CheckStatus.INVALID if found.errors else CheckStatus.OK)
+
+
+def build_scene_geometry(scene: Scene, dx: float) -> BuiltGeometry:
+    """The grid, the solids and the membranes of a scene."""
+    return build_geometry(
+        scene.domain.size_m,
+        dx,
+        [item.shape for item in scene.objects],
+        [speaker.membrane for speaker in scene.speakers],
+        scene.domain.cpml_cells,
+        cost.absorbing_sides(scene),
+        {item.shape.id: item.absorption for item in scene.objects},
+    )
 
 
 # -- what the solvers can do -----------------------------------------------------------------------
@@ -346,7 +353,7 @@ def _caps(scene: Scene | None, limits: MachineLimits) -> dict[str, float]:
     return caps
 
 
-def _memory_caps(scene: Scene, limits: MachineLimits, machine: MachineState) -> tuple[float, float]:
+def memory_caps(scene: Scene, limits: MachineLimits, machine: MachineState) -> tuple[float, float]:
     """The bytes a run may take, and those it may take without touching the reserve.
 
     The reserve comes off the memory of the machine, not off the fraction: the rest of the fraction

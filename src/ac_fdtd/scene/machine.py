@@ -19,8 +19,10 @@ A GB is 2**30 bytes here, as in the size of a machine's memory.
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
+import resource
 import subprocess
 import sys
 import tomllib
@@ -37,6 +39,7 @@ __all__ = [
     "MachineState",
     "ReserveMode",
     "load_limits",
+    "process_bytes",
     "read_machine",
 ]
 
@@ -126,6 +129,25 @@ def read_machine(in_flight: int = 0) -> MachineState:
     except (OSError, subprocess.SubprocessError):
         available = None
     return MachineState(total, available, in_flight)
+
+
+def process_bytes() -> int:
+    """The memory this process has now. On macOS its footprint, which counts what was compressed or
+    swapped: the resident size falls just when a machine runs out."""
+    try:
+        if sys.platform == "darwin":
+            # struct rusage_info_v0: a uuid of 16 bytes, then 64-bit fields, the 8th of which is
+            # the footprint.
+            usage = (ctypes.c_uint64 * 64)()
+            if ctypes.CDLL(None).proc_pid_rusage(os.getpid(), 0, ctypes.byref(usage)) == 0:
+                return int(usage[2 + 7])
+        else:
+            pages = int(Path("/proc/self/statm").read_text().split()[1])
+            return pages * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, AttributeError, ValueError):
+        pass
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # bytes on macOS, else kB
+    return peak if sys.platform == "darwin" else peak * 1024
 
 
 def parse_vm_stat(text: str) -> int | None:
