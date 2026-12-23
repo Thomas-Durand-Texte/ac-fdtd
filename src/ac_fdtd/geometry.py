@@ -1,0 +1,966 @@
+"""From objects in metres to the cells of a 3D grid: boxes, tubes, spheres, baffles, membranes.
+
+The solvers take a boolean mask of solid cells and, for each membrane, the faces of a plug of those
+cells. This module makes both from a list of objects, and says how far the result is from what was
+asked::
+
+    dx = lattice_dx(2000.0, [0.02])                       # the 20 mm walls get whole cells
+    built = build_geometry(
+        size=(1.2, 1.0, 1.0),
+        dx=dx,
+        objects=[Box("cabinet", (0.3, 0.3, 0.3), (0.6, 0.7, 0.7), wall=0.02)],
+        membranes=[Membrane("woofer", "cabinet", Side.X_MAX, (0.5, 0.5), Disc(0.065))],
+        cpml_cells=10,
+    )
+    solver = ScalarFDTD(built.grid, rigid_cells=built.rigid_cells, absorbing_boundary=...)
+    solver.add_membrane(built.membranes["woofer"], driver)    # a driver built with solver.dt
+    solver.add_pressure_receiver(built.to_grid((1.0, 0.5, 0.5)))
+
+**Two frames.** Objects, sources and microphones are in metres from the minimum corner of the
+*physical domain*. An absorbing layer (CPML) lives inside the solver's grid, so the grid is padded
+by ``cpml_cells`` on each absorbing side, and a point in the solver's frame is shifted by that much.
+Only :meth:`BuiltGeometry.to_grid` does the shift: pass it every point given to a solver.
+
+**The rule.** A cell is solid when its centre is strictly inside the material of an object. A centre
+exactly on a surface is air, whatever the rounding of the metres: the comparison has a margin of a
+millionth of a cell. Curved surfaces become staircases, and their area does not converge to the true
+one when ``dx`` shrinks (a sphere's tends to 1.5 times it), although the volume does.
+
+**What is refused.** Geometry that would run and give a wrong answer: an object out of the domain, a
+wall that vanishes between two centres, a closed box or tube that leaks, a membrane that is not flat
+or not free on both sides. All the problems are collected in one :class:`GeometryError`. What is
+only inexact, such as a wall of 1.5 cells, is a warning in the report.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+
+import numpy as np
+
+from .boundaries import FACES
+from .grid import Grid
+from .membrane import MembraneFaces, membrane_faces
+
+__all__ = [
+    "Baffle",
+    "Box",
+    "BuiltGeometry",
+    "Cylinder",
+    "Disc",
+    "GeometryError",
+    "GeometryReport",
+    "Membrane",
+    "MembraneReport",
+    "ObjectReport",
+    "Rect",
+    "Side",
+    "SolidBox",
+    "Sphere",
+    "build_geometry",
+    "lattice_dx",
+]
+
+#: Margin of every comparison of a centre with a surface, in cells. The metres of a surface that
+#: should fall on a centre or on a cell face carry round-off, which must not decide.
+_TOLERANCE = 1e-6
+
+#: Relative error of a membrane's area above which the report warns.
+_AREA_WARNING = 0.05
+
+Point = tuple[float, float, float]
+Span = tuple[float, float]
+
+
+class GeometryError(ValueError):
+    """The geometry cannot be simulated as asked. ``problems`` lists every reason found."""
+
+    def __init__(self, problems: Sequence[str]) -> None:
+        self.problems = tuple(problems)
+        super().__init__("\n".join(self.problems))
+
+
+class Side(StrEnum):
+    """A side of an object, named by its outward normal."""
+
+    X_MIN = "-x"
+    X_MAX = "+x"
+    Y_MIN = "-y"
+    Y_MAX = "+y"
+    Z_MIN = "-z"
+    Z_MAX = "+z"
+
+    @property
+    def axis(self) -> int:
+        return "xyz".index(self.value[1])
+
+    @property
+    def sign(self) -> int:
+        return 1 if self.value[0] == "+" else -1
+
+
+# -- the objects -----------------------------------------------------------------------------------
+#
+# To the builder an object is an outer region minus a cavity. Both are tested on the centres of the
+# cells, given in cells from the origin of the physical domain, as three arrays that broadcast.
+
+
+def _others(axis: int) -> tuple[int, int]:
+    """The two axes across ``axis``, in increasing order."""
+    return tuple(a for a in range(3) if a != axis)  # type: ignore[return-value]
+
+
+def _within(centres: Sequence[np.ndarray], spans: Sequence[Span], margin: float) -> np.ndarray:
+    """Centres between ``lo + margin`` and ``hi - margin`` on every axis."""
+    inside = np.ones((1, 1, 1), dtype=bool)
+    for centre, (lo, hi) in zip(centres, spans, strict=True):
+        inside = inside & (centre > lo + margin) & (centre < hi - margin)
+    return inside
+
+
+def _block_measures(lengths: Sequence[float]) -> tuple[float, float]:
+    """Volume and surface of a rectangular block."""
+    a, b, c = lengths
+    return a * b * c, 2.0 * (a * b + b * c + c * a)
+
+
+class _Object:
+    """What the builder asks of an object. Lengths are in cells for the regions, else in metres."""
+
+    id: str
+
+    def spans(self) -> list[Span]:
+        """Bounding box; infinite along an axis where the object crosses the whole grid."""
+        raise NotImplementedError
+
+    def outer(self, centres: Sequence[np.ndarray], dx: float) -> np.ndarray:
+        raise NotImplementedError
+
+    def cavity(self, centres: Sequence[np.ndarray], dx: float) -> np.ndarray | None:
+        """The air enclosed by the walls, or ``None`` for a solid object."""
+        return None
+
+    #: Whether the walls are meant to seal the cavity.
+    closed = False
+
+    def walls(self) -> list[tuple[int, Span]]:
+        """The flat walls, as (axis, span along it)."""
+        return []
+
+    def curved_wall(self) -> float | None:
+        """Thickness of a wall that follows no axis."""
+        return None
+
+    def smallest(self) -> float:
+        """The smallest dimension, walls included."""
+        raise NotImplementedError
+
+    def measures(self) -> tuple[float, float] | None:
+        """Exact volume and surface of the material, or ``None`` if it depends on the domain."""
+        raise NotImplementedError
+
+
+def _check_spans(name: str, spans: Iterable[Span]) -> None:
+    for lo, hi in spans:
+        if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+            raise ValueError(f"{name}: a minimum must be less than its maximum, got {lo} and {hi}")
+
+
+def _check_positive(name: str, what: str, value: float) -> None:
+    if not (value > 0.0 and math.isfinite(value)):
+        raise ValueError(f"{name}: {what} must be finite and positive, got {value}")
+
+
+@dataclass(frozen=True)
+class SolidBox(_Object):
+    """A filled rectangular block between two corners."""
+
+    id: str
+    minimum: Point
+    maximum: Point
+
+    def __post_init__(self) -> None:
+        _check_spans(self.id, self.spans())
+
+    def spans(self) -> list[Span]:
+        return list(zip(self.minimum, self.maximum, strict=True))
+
+    def outer(self, centres, dx):
+        return _within(centres, [(lo / dx, hi / dx) for lo, hi in self.spans()], _TOLERANCE)
+
+    def smallest(self) -> float:
+        return min(hi - lo for lo, hi in self.spans())
+
+    def measures(self):
+        return _block_measures([hi - lo for lo, hi in self.spans()])
+
+
+@dataclass(frozen=True)
+class Box(SolidBox):
+    """A hollow box. ``minimum`` and ``maximum`` are its *outer* corners.
+
+    Args:
+        wall: Thickness of the walls, taken inwards.
+        open_faces: Sides with no wall at all; between two that touch, the edge goes too. A box
+            with none is closed, and must not leak.
+    """
+
+    wall: float
+    open_faces: tuple[Side, ...] = ()
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        _check_positive(self.id, "wall", self.wall)
+        sides = tuple(dict.fromkeys(Side(side) for side in self.open_faces))  # each one once
+        if len(sides) == len(Side):
+            raise ValueError(f"{self.id}: a box with all its sides open has no wall")
+        object.__setattr__(self, "open_faces", sides)
+        if min(hi - lo for lo, hi in self._inner(0.0)) <= 0.0:
+            raise ValueError(f"{self.id}: walls of {self.wall} m leave no room inside")
+
+    @property
+    def closed(self) -> bool:
+        return not self.open_faces
+
+    def _inner(self, beyond: float) -> list[Span]:
+        """The cavity, going ``beyond`` the outer surface on the open sides."""
+        spans = []
+        for axis, (lo, hi) in enumerate(self.spans()):
+            open_signs = {side.sign for side in self.open_faces if side.axis == axis}
+            spans.append(
+                (
+                    lo - beyond if -1 in open_signs else lo + self.wall,
+                    hi + beyond if 1 in open_signs else hi - self.wall,
+                )
+            )
+        return spans
+
+    def cavity(self, centres, dx):
+        # The margin is outwards: a centre on the inner surface is not strictly inside the wall.
+        spans = [(lo / dx, hi / dx) for lo, hi in self._inner(math.inf)]
+        return self.outer(centres, dx) & _within(centres, spans, -_TOLERANCE)
+
+    def walls(self):
+        found = []
+        for axis, (lo, hi) in enumerate(self.spans()):
+            sides = {side.sign for side in self.open_faces if side.axis == axis}
+            if -1 not in sides:
+                found.append((axis, (lo, lo + self.wall)))
+            if 1 not in sides:
+                found.append((axis, (hi - self.wall, hi)))
+        return found
+
+    def smallest(self) -> float:
+        return min(self.wall, *(hi - lo for lo, hi in self._inner(0.0)))
+
+    def measures(self):
+        volume, area = super().measures()
+        lengths = [hi - lo for lo, hi in self._inner(0.0)]
+        inner_volume, inner_area = _block_measures(lengths)
+        # An open side is a hole of the size of the cavity, missing from the outer surface and
+        # from the inner one.
+        holes = sum(math.prod(lengths[a] for a in _others(side.axis)) for side in self.open_faces)
+        return volume - inner_volume, area + inner_area - 2.0 * holes
+
+
+@dataclass(frozen=True)
+class Cylinder(_Object):
+    """A solid cylinder, or a tube.
+
+    Args:
+        axis: 0, 1 or 2, the direction of its length.
+        centre: Of its section, on the two other axes in increasing order.
+        radius: Outer radius.
+        span: From where to where along ``axis``.
+        wall: Thickness of a tube's wall, taken inwards; ``None`` is a solid cylinder.
+        capped: Whether a tube has an end wall, of the same thickness, at its low and high ends.
+            With both it is closed, and must not leak.
+    """
+
+    id: str
+    axis: int
+    centre: tuple[float, float]
+    radius: float
+    span: Span
+    wall: float | None = None
+    capped: tuple[bool, bool] = (False, False)
+
+    def __post_init__(self) -> None:
+        if self.axis not in (0, 1, 2):
+            raise ValueError(f"{self.id}: axis must be 0, 1 or 2, got {self.axis!r}")
+        _check_positive(self.id, "radius", self.radius)
+        _check_spans(self.id, [self.span])
+        if self.wall is None:
+            if any(self.capped):
+                raise ValueError(f"{self.id}: only a tube, with a wall, can be capped")
+            return
+        _check_positive(self.id, "wall", self.wall)
+        lo, hi = self._inner(0.0)
+        if self.wall >= self.radius or hi <= lo:
+            raise ValueError(f"{self.id}: walls of {self.wall} m leave no room inside")
+
+    @property
+    def closed(self) -> bool:
+        return self.wall is not None and all(self.capped)
+
+    def spans(self) -> list[Span]:
+        spans = [self.span] * 3
+        for axis, centre in zip(_others(self.axis), self.centre, strict=True):
+            spans[axis] = (centre - self.radius, centre + self.radius)
+        return spans
+
+    def _inner(self, beyond: float) -> Span:
+        assert self.wall is not None
+        lo, hi = self.span
+        return (
+            lo + self.wall if self.capped[0] else lo - beyond,
+            hi - self.wall if self.capped[1] else hi + beyond,
+        )
+
+    def _distance(self, centres, dx) -> np.ndarray:
+        a, b = (
+            centres[axis] - centre / dx
+            for axis, centre in zip(_others(self.axis), self.centre, strict=True)
+        )
+        return np.sqrt(a**2 + b**2)
+
+    def _along(self, centres, span: Span, dx: float, margin: float) -> np.ndarray:
+        along = centres[self.axis]
+        return (along > span[0] / dx + margin) & (along < span[1] / dx - margin)
+
+    def outer(self, centres, dx):
+        inside = self._distance(centres, dx) < self.radius / dx - _TOLERANCE
+        return inside & self._along(centres, self.span, dx, _TOLERANCE)
+
+    def cavity(self, centres, dx):
+        if self.wall is None:
+            return None
+        inside = self._distance(centres, dx) < (self.radius - self.wall) / dx + _TOLERANCE
+        inside = inside & self._along(centres, self._inner(math.inf), dx, -_TOLERANCE)
+        return self.outer(centres, dx) & inside
+
+    def walls(self):
+        lo, hi = self.span
+        found = []
+        if self.capped[0]:
+            found.append((self.axis, (lo, lo + self.wall)))
+        if self.capped[1]:
+            found.append((self.axis, (hi - self.wall, hi)))
+        return found
+
+    def curved_wall(self):
+        return self.wall
+
+    def smallest(self) -> float:
+        sizes = [2.0 * self.radius, self.span[1] - self.span[0]]
+        if self.wall is not None:
+            lo, hi = self._inner(0.0)
+            sizes += [self.wall, 2.0 * (self.radius - self.wall), hi - lo]
+        return min(sizes)
+
+    def measures(self):
+        def cylinder(radius, length):
+            section = math.pi * radius**2
+            return section * length, 2.0 * math.pi * radius * length + 2.0 * section
+
+        volume, area = cylinder(self.radius, self.span[1] - self.span[0])
+        if self.wall is None:
+            return volume, area
+        lo, hi = self._inner(0.0)
+        inner_radius = self.radius - self.wall
+        inner_volume, inner_area = cylinder(inner_radius, hi - lo)
+        holes = self.capped.count(False) * math.pi * inner_radius**2
+        return volume - inner_volume, area + inner_area - 2.0 * holes
+
+
+@dataclass(frozen=True)
+class Sphere(_Object):
+    """A solid sphere."""
+
+    id: str
+    centre: Point
+    radius: float
+
+    def __post_init__(self) -> None:
+        _check_positive(self.id, "radius", self.radius)
+
+    def spans(self) -> list[Span]:
+        return [(c - self.radius, c + self.radius) for c in self.centre]
+
+    def outer(self, centres, dx):
+        squared = sum((x - c / dx) ** 2 for x, c in zip(centres, self.centre, strict=True))
+        return np.sqrt(squared) < self.radius / dx - _TOLERANCE
+
+    def smallest(self) -> float:
+        return 2.0 * self.radius
+
+    def measures(self):
+        return 4.0 / 3.0 * math.pi * self.radius**3, 4.0 * math.pi * self.radius**2
+
+
+@dataclass(frozen=True)
+class Baffle(_Object):
+    """A plate across ``axis``.
+
+    Args:
+        axis: The direction of its thickness.
+        span: From where to where along ``axis``.
+        extent: Its spans on the two other axes, in increasing order. ``None`` crosses the whole
+            grid, the absorbing layer included, so that nothing goes round it: an infinite baffle.
+    """
+
+    id: str
+    axis: int
+    span: Span
+    extent: tuple[Span, Span] | None = None
+
+    def __post_init__(self) -> None:
+        if self.axis not in (0, 1, 2):
+            raise ValueError(f"{self.id}: axis must be 0, 1 or 2, got {self.axis!r}")
+        _check_spans(self.id, [self.span, *(self.extent or ())])
+
+    def spans(self) -> list[Span]:
+        spans = [self.span] * 3
+        across = self.extent or ((-math.inf, math.inf),) * 2
+        for axis, span in zip(_others(self.axis), across, strict=True):
+            spans[axis] = span
+        return spans
+
+    def outer(self, centres, dx):
+        return _within(centres, [(lo / dx, hi / dx) for lo, hi in self.spans()], _TOLERANCE)
+
+    def walls(self):
+        return [(self.axis, self.span)]
+
+    def smallest(self) -> float:
+        return min(hi - lo for lo, hi in self.spans())
+
+    def measures(self):
+        if self.extent is None:
+            return None
+        return _block_measures([hi - lo for lo, hi in self.spans()])
+
+
+@dataclass(frozen=True)
+class Disc:
+    """A round membrane."""
+
+    radius: float
+
+    def __post_init__(self) -> None:
+        _check_positive("disc", "radius", self.radius)
+
+    @property
+    def area(self) -> float:
+        return math.pi * self.radius**2
+
+    @property
+    def half_widths(self) -> tuple[float, float]:
+        return (self.radius, self.radius)
+
+    def contains(self, a: np.ndarray, b: np.ndarray, dx: float) -> np.ndarray:
+        """``a`` and ``b`` are distances from the centre along the two axes, in cells."""
+        return np.sqrt(a**2 + b**2) < self.radius / dx - _TOLERANCE
+
+
+@dataclass(frozen=True)
+class Rect:
+    """A rectangular membrane, its sides along the two axes in increasing order."""
+
+    width: float
+    height: float
+
+    def __post_init__(self) -> None:
+        _check_positive("rect", "width", self.width)
+        _check_positive("rect", "height", self.height)
+
+    @property
+    def area(self) -> float:
+        return self.width * self.height
+
+    @property
+    def half_widths(self) -> tuple[float, float]:
+        return (0.5 * self.width, 0.5 * self.height)
+
+    def contains(self, a: np.ndarray, b: np.ndarray, dx: float) -> np.ndarray:
+        return (np.abs(a) < 0.5 * self.width / dx - _TOLERANCE) & (
+            np.abs(b) < 0.5 * self.height / dx - _TOLERANCE
+        )
+
+
+@dataclass(frozen=True)
+class Membrane:
+    """A piston through a flat wall of another object, over the whole thickness of the wall.
+
+    Args:
+        host: The ``id`` of that object.
+        face: The side of the host the front of the membrane looks to.
+        centre: On the two other axes, in increasing order.
+        shape: :class:`Disc` or :class:`Rect`.
+    """
+
+    id: str
+    host: str
+    face: Side
+    centre: tuple[float, float]
+    shape: Disc | Rect
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "face", Side(self.face))
+
+
+# -- the results -----------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ObjectReport:
+    """An object as asked and as built. Volumes in m^3 and areas in m^2, of the material.
+
+    ``volume`` and ``area`` are ``None`` for a baffle across the whole grid. ``grid_area`` counts
+    every face of the staircase, so on a curved surface it stays above the true area at any ``dx``.
+    ``smallest`` is the smallest dimension, walls included, in cells.
+    """
+
+    id: str
+    volume: float | None
+    grid_volume: float
+    area: float | None
+    grid_area: float
+    smallest: float
+
+
+@dataclass(frozen=True)
+class MembraneReport:
+    """A membrane as asked and as built.
+
+    ``grid_area`` is the ``Sd`` of the simulation, which the force and the flow both use.
+    ``centre_offset`` is the distance in metres between the centre of its cells and the one asked.
+    """
+
+    id: str
+    area: float
+    grid_area: float
+    centre_offset: float
+    thickness_cells: int
+
+
+@dataclass(frozen=True)
+class GeometryReport:
+    """How close the grid is to the request. ``size`` is the physical domain actually simulated."""
+
+    size: Point
+    objects: tuple[ObjectReport, ...]
+    membranes: tuple[MembraneReport, ...]
+    warnings: tuple[str, ...]
+
+
+@dataclass(frozen=True, eq=False)
+class BuiltGeometry:
+    """What a solver needs.
+
+    Attributes:
+        grid: Includes the absorbing layer.
+        rigid_cells: The mask of solid cells, plugs included.
+        membranes: For ``add_membrane``, by the ``id`` of each membrane.
+        cpml_cells, absorbing: For the solver's ``AbsorbingBoundary``: its ``thickness`` and
+            ``faces``. The grid is padded for exactly these, so give the solver no others.
+        report: What the staircase changed.
+    """
+
+    grid: Grid
+    rigid_cells: np.ndarray
+    membranes: dict[str, MembraneFaces]
+    cpml_cells: int
+    absorbing: tuple[tuple[int, int], ...]
+    report: GeometryReport
+
+    def to_grid(self, point: Point) -> Point:
+        """A point of the physical domain, in the solver's frame.
+
+        Raises:
+            ValueError: If it is outside the domain, or in a solid cell, where a source is silent
+                and a microphone reads zero.
+        """
+        shifted = []
+        for axis, (x, size) in enumerate(zip(point, self.report.size, strict=True)):
+            margin = _TOLERANCE * self.grid.dx
+            if not -margin <= x <= size + margin:
+                raise ValueError(f"{point} is outside the domain of {self.report.size} m")
+            shifted.append(x + _padding(self.cpml_cells, self.absorbing, axis)[0] * self.grid.dx)
+        moved = (shifted[0], shifted[1], shifted[2])
+        if self.rigid_cells[self.grid.cell_index(moved)]:
+            raise ValueError(f"{point} is in a solid cell")
+        return moved
+
+
+# -- the builder -----------------------------------------------------------------------------------
+
+
+def lattice_dx(
+    max_frequency: float,
+    thicknesses: Sequence[float] = (),
+    sound_speed: float = 343.0,
+    points_per_wavelength: float = 8.0,
+) -> float:
+    """The largest ``dx`` that resolves ``max_frequency`` and gives whole cells to each thickness.
+
+    Raises:
+        ValueError: If that takes more than 4 times the resolution the frequency needs, that is 256
+            times the work: better to change a thickness, or to leave it out and accept its error.
+    """
+    if not (max_frequency > 0.0 and sound_speed > 0.0 and points_per_wavelength > 0.0):
+        raise ValueError("the frequency, speed and points per wavelength must be positive")
+    if any(not (t > 0.0 and math.isfinite(t)) for t in thicknesses):
+        raise ValueError(f"thicknesses must be finite and positive, got {list(thicknesses)}")
+    coarsest = sound_speed / (points_per_wavelength * max_frequency)
+    if not thicknesses:
+        return coarsest
+    thinnest = min(thicknesses)
+    count = max(1, math.ceil(thinnest / coarsest - _TOLERANCE))
+    while thinnest / count >= coarsest / 4.0:
+        dx = thinnest / count
+        if all(_is_whole(t / dx) for t in thicknesses):
+            return dx
+        count += 1
+    raise ValueError(
+        f"no dx between {coarsest / 4.0:.3g} and {coarsest:.3g} m divides all of "
+        f"{list(thicknesses)} m"
+    )
+
+
+def _is_whole(cells: float) -> bool:
+    return abs(cells - round(cells)) <= _TOLERANCE * max(1.0, cells)
+
+
+def _padding(cells: int, absorbing: Iterable[tuple[int, int]], axis: int) -> tuple[int, int]:
+    """Cells of absorbing layer before and after the physical domain on one axis."""
+    absorbing = tuple(absorbing)
+    return (cells * ((axis, 0) in absorbing), cells * ((axis, 1) in absorbing))
+
+
+@dataclass
+class _Raster:
+    """The cells of an object, over its bounding box only: a mask per object of the whole grid
+    would cost more than the simulation when there are many."""
+
+    window: tuple[slice, slice, slice]
+    outer: np.ndarray
+    solid: np.ndarray
+
+
+class _Builder:
+    def __init__(self, size, dx, cpml_cells, absorbing) -> None:
+        self.dx = dx
+        self.cells = [max(1, round(length / dx)) for length in size]
+        self.pads = [_padding(cpml_cells, absorbing, axis) for axis in range(3)]
+        shape = [n + low + high for n, (low, high) in zip(self.cells, self.pads, strict=True)]
+        self.grid = Grid(dx, *shape)
+        self.problems: list[str] = []
+        self.warnings: list[str] = []
+        self.size = tuple(n * dx for n in self.cells)
+        for axis, (asked, built) in enumerate(zip(size, self.size, strict=True)):
+            if not _is_whole(asked / dx):
+                self.warnings.append(
+                    f"domain: {asked:g} m along {'xyz'[axis]} is not a whole number of cells, "
+                    f"{built:.6g} m is simulated"
+                )
+
+    def centres(self, axis: int, window: slice = slice(None)) -> np.ndarray:
+        """Centres of the grid's cells, in cells from the origin of the physical domain."""
+        return np.arange(self.grid.shape[axis])[window] + 0.5 - self.pads[axis][0]
+
+    def rasterise(self, item: _Object) -> _Raster:
+        window = []
+        for axis, (lo, hi) in enumerate(item.spans()):
+            n, low = self.grid.shape[axis], self.pads[axis][0]
+            first = 0 if lo == -math.inf else math.floor(lo / self.dx) + low
+            last = n if hi == math.inf else math.ceil(hi / self.dx) + low
+            window.append(slice(min(max(first, 0), n), min(max(last, 0), n)))
+        centres = [
+            self.centres(axis, part).reshape([-1 if a == axis else 1 for a in range(3)])
+            for axis, part in enumerate(window)
+        ]
+        shape = tuple(part.stop - part.start for part in window)
+        outer = np.broadcast_to(item.outer(centres, self.dx), shape)
+        cavity = item.cavity(centres, self.dx)
+        return _Raster(tuple(window), outer, outer if cavity is None else outer & ~cavity)
+
+    def check_object(self, item: _Object, raster: _Raster) -> None:
+        for axis, (lo, hi) in enumerate(item.spans()):
+            for value in (lo, hi):
+                beyond = max(-value, value - self.size[axis]) / self.dx
+                if math.isfinite(value) and beyond > _TOLERANCE:
+                    self.problems.append(
+                        f"{item.id}: {value:g} m along {'xyz'[axis]} is outside the domain, "
+                        f"0 to {self.size[axis]:g} m"
+                    )
+        if not raster.solid.any():
+            self.problems.append(f"{item.id}: no cell centre is inside it, use a smaller dx")
+            return
+        self._check_walls(item)
+
+    def _check_walls(self, item: _Object) -> None:
+        inexact = []
+        for axis, (lo, hi) in item.walls():
+            centres = self.centres(axis)
+            inside = (centres > lo / self.dx + _TOLERANCE) & (centres < hi / self.dx - _TOLERANCE)
+            count, asked = int(np.count_nonzero(inside)), (hi - lo) / self.dx
+            where = f"{item.id}: the wall from {lo:g} to {hi:g} m along {'xyz'[axis]}"
+            if count == 0:
+                self.problems.append(f"{where} has no cell, it is {asked:.3g} cells thick")
+            elif abs(count - asked) > _TOLERANCE * max(1.0, asked):
+                inexact.append(f"{where} is {asked:.3g} cells thick and becomes {count}")
+        self.warnings += inexact
+        curved = item.curved_wall()
+        if curved is not None:
+            asked = curved / self.dx
+            if asked < 1.0 - _TOLERANCE:
+                self.problems.append(
+                    f"{item.id}: its round wall is {asked:.3g} cells thick, at least 1 is needed"
+                )
+            elif not _is_whole(asked):
+                self.warnings.append(
+                    f"{item.id}: its round wall is {asked:.3g} cells thick, so uneven on the grid"
+                )
+
+    def check_leaks(self, item: _Object, raster: _Raster, rigid: np.ndarray) -> None:
+        """Air must not go from the cavity of a closed object to the outside.
+
+        Any way out crosses, somewhere, from an air cell of the outer region to an air cell that is
+        not in it, through one face. So it is enough to look at those pairs, with no flood fill.
+        """
+        # One more cell around, where the grid has one: past the grid's edge there is a rigid wall.
+        window = tuple(
+            slice(max(part.start - 1, 0), min(part.stop + 1, n))
+            for part, n in zip(raster.window, self.grid.shape, strict=True)
+        )
+        inside = np.zeros([part.stop - part.start for part in window], dtype=bool)
+        inside[
+            tuple(
+                slice(part.start - around.start, part.stop - around.start)
+                for part, around in zip(raster.window, window, strict=True)
+            )
+        ] = raster.outer
+        air = ~rigid[window]
+        for axis in range(3):
+            lower = tuple(slice(None, -1) if a == axis else slice(None) for a in range(3))
+            upper = tuple(slice(1, None) if a == axis else slice(None) for a in range(3))
+            leak = air[lower] & air[upper] & (inside[lower] != inside[upper])
+            if leak.any():
+                cell = np.argwhere(leak)[0] + [part.start for part in window]
+                point = [
+                    float((i + 0.5 - pad[0]) * self.dx)
+                    for i, pad in zip(cell, self.pads, strict=True)
+                ]
+                self.problems.append(
+                    f"{item.id}: it is closed but leaks through {np.count_nonzero(leak)} cell "
+                    f"faces along {'xyz'[axis]}, one near ({', '.join(f'{x:.4g}' for x in point)}) "
+                    "m: make the wall thicker, or dx smaller"
+                )
+                return
+
+    def report_object(self, item: _Object, raster: _Raster) -> ObjectReport:
+        # The physical domain only: a baffle also crosses the absorbing layer.
+        inner = tuple(
+            slice(max(low - part.start, 0), max(low + n - part.start, 0))
+            for part, n, (low, _) in zip(raster.window, self.cells, self.pads, strict=True)
+        )
+        solid = raster.solid[inner]
+        faces = 0
+        for axis, (lo, _) in enumerate(item.spans()):
+            # Every change between solid and not, the object's own edges included unless it goes on
+            # past the domain.
+            edges = [(0, 0)] * 3
+            if lo != -math.inf:
+                edges[axis] = (1, 1)
+            faces += int(np.count_nonzero(np.diff(np.pad(solid, edges), axis=axis)))
+        volume, area = item.measures() or (None, None)
+        return ObjectReport(
+            id=item.id,
+            volume=volume,
+            grid_volume=int(np.count_nonzero(solid)) * self.dx**3,
+            area=area,
+            grid_area=faces * self.dx**2,
+            smallest=item.smallest() / self.dx,
+        )
+
+    def plug(self, membrane: Membrane, host: _Raster) -> tuple[np.ndarray, MembraneReport] | None:
+        """The cells of the host the membrane replaces, as an ``(n, 3)`` array of grid indices."""
+        axis, sign = membrane.face.axis, membrane.face.sign
+        across = _others(axis)
+        for a, c, half in zip(across, membrane.centre, membrane.shape.half_widths, strict=True):
+            # Part of it would be cut off with no other sign than its area.
+            if min(c - half, self.size[a] - c - half) < -_TOLERANCE * self.dx:
+                self.problems.append(f"{membrane.id}: it goes out of the domain")
+                return None
+        offsets = [
+            self.centres(a, host.window[a]) - c / self.dx
+            for a, c in zip(across, membrane.centre, strict=True)
+        ]
+        # The whole section, to know when the membrane is wider than its host.
+        full = [self.centres(a) - c / self.dx for a, c in zip(across, membrane.centre, strict=True)]
+        section = membrane.shape.contains(offsets[0][:, None], offsets[1][None, :], self.dx)
+        wanted = np.count_nonzero(
+            membrane.shape.contains(full[0][:, None], full[1][None, :], self.dx)
+        )
+        if not wanted:
+            self.problems.append(f"{membrane.id}: no cell centre is inside it, use a smaller dx")
+            return None
+
+        # Columns of the host's cells under the membrane, from the front inwards.
+        columns = np.moveaxis(host.solid, axis, 0)[:, section]
+        if sign > 0:
+            columns = columns[::-1]
+        first = columns.argmax(axis=0)  # where each one meets the host
+        if np.count_nonzero(section) < wanted or not columns.any(axis=0).all():
+            self.problems.append(f"{membrane.id}: it is wider than its host {membrane.host}")
+            return None
+        # Length of the run of solid cells that starts there: it stops at the first air cell.
+        order = np.arange(len(columns))[:, None]
+        after = (order >= first) & ~columns
+        last = np.where(after.any(axis=0), after.argmax(axis=0), len(columns))
+        if np.ptp(first) or np.ptp(last):
+            self.problems.append(
+                f"{membrane.id}: the wall of {membrane.host} behind it is not flat and of one "
+                "thickness: a curved side, or a membrane that reaches another wall"
+            )
+            return None
+
+        depth = np.arange(first[0], last[0])
+        if sign > 0:
+            depth = len(columns) - 1 - depth
+        a, b = (index.astype(np.int64) for index in np.nonzero(section))
+        cells = np.zeros((depth.size * a.size, 3), dtype=np.int64)
+        cells[:, axis] = np.repeat(depth, a.size) + host.window[axis].start
+        cells[:, across[0]] = np.tile(a, depth.size) + host.window[across[0]].start
+        cells[:, across[1]] = np.tile(b, depth.size) + host.window[across[1]].start
+
+        report = MembraneReport(
+            id=membrane.id,
+            area=membrane.shape.area,
+            grid_area=a.size * self.dx**2,
+            centre_offset=self.dx * float(np.hypot(offsets[0][a].mean(), offsets[1][b].mean())),
+            thickness_cells=depth.size,
+        )
+        error = report.grid_area / report.area - 1.0
+        if abs(error) > _AREA_WARNING:
+            self.warnings.append(
+                f"{membrane.id}: its area on the grid is {100.0 * error:+.1f} % off, "
+                f"{report.grid_area:.4g} m2 instead of {report.area:.4g}"
+            )
+        return cells, report
+
+    def in_layer(self, cells: np.ndarray) -> bool:
+        """Whether any of these cells (flat indices) is in the absorbing layer."""
+        return any(
+            np.any((index < low) | (index >= low + n))
+            for index, n, (low, _) in zip(
+                np.unravel_index(cells, self.grid.shape), self.cells, self.pads, strict=True
+            )
+        )
+
+
+def build_geometry(
+    size: Point,
+    dx: float,
+    objects: Sequence[_Object] = (),
+    membranes: Sequence[Membrane] = (),
+    cpml_cells: int = 0,
+    absorbing: tuple[tuple[int, int], ...] = FACES,
+) -> BuiltGeometry:
+    """Rasterise objects and membranes on a grid of spacing ``dx``.
+
+    Objects may overlap: the solid is their union. A membrane may not overlap anything but its host.
+
+    Args:
+        size: The physical domain in metres, rounded to whole cells.
+        dx: See :func:`lattice_dx`.
+        objects: :class:`Box`, :class:`SolidBox`, :class:`Cylinder`, :class:`Sphere` or
+            :class:`Baffle`, each with its own ``id``.
+        membranes: Each with its own ``id`` too.
+        cpml_cells: Thickness of the absorbing layer, added around the physical domain.
+        absorbing: The ``(axis, side)`` pairs it is added on, all six by default.
+
+    Raises:
+        GeometryError: With every problem found.
+    """
+    if not (dx > 0.0 and math.isfinite(dx)):
+        raise ValueError(f"dx must be finite and positive, got {dx}")
+    if len(size) != 3 or not all(length > 0.0 and math.isfinite(length) for length in size):
+        raise ValueError(f"size must be three finite and positive lengths, got {size}")
+    if cpml_cells < 0:
+        raise ValueError(f"cpml_cells must not be negative, got {cpml_cells}")
+    if unknown := set(absorbing) - set(FACES):
+        raise ValueError(f"absorbing must hold (axis, side) pairs, got {sorted(unknown)}")
+    absorbing = tuple(absorbing) if cpml_cells else ()
+    names = [item.id for item in (*objects, *membranes)]
+    if len(set(names)) < len(names):
+        raise GeometryError(
+            [f"the id {n!r} is used twice" for n in sorted(set(names)) if names.count(n) > 1]
+        )
+
+    builder = _Builder(size, dx, cpml_cells, absorbing)
+    rigid = np.zeros(builder.grid.shape, dtype=bool)
+    rasters: dict[str, _Raster] = {}
+    for item in objects:
+        raster = rasters[item.id] = builder.rasterise(item)
+        builder.check_object(item, raster)
+        rigid[raster.window] |= raster.solid
+
+    faces: dict[str, MembraneFaces] = {}
+    membrane_reports = []
+    plugs: dict[str, np.ndarray] = {}
+    for membrane in membranes:
+        host = rasters.get(membrane.host)
+        if host is None:
+            builder.problems.append(f"{membrane.id}: there is no object {membrane.host!r}")
+            continue
+        built = builder.plug(membrane, host)
+        if built is None:
+            continue
+        cells, report = built
+        plug = np.zeros_like(rigid)
+        plug[tuple(cells.T)] = True
+        others = [
+            name
+            for name, raster in rasters.items()
+            if name != membrane.host and np.any(plug[raster.window] & raster.solid)
+        ]
+        others += [name for name, other in plugs.items() if plug[tuple(other.T)].any()]
+        if others:
+            builder.problems.append(f"{membrane.id}: it overlaps {', '.join(others)}")
+            continue
+        plugs[membrane.id] = cells
+        try:
+            found = membrane_faces(rigid, plug, membrane.face.axis, membrane.face.sign, dx)
+        except ValueError as error:
+            builder.problems.append(f"{membrane.id}: {error}")
+            continue
+        if builder.in_layer(np.concatenate([found.front, found.back])):
+            builder.problems.append(f"{membrane.id}: it touches the absorbing layer")
+            continue
+        faces[membrane.id] = found
+        membrane_reports.append(report)
+
+    if not builder.problems:  # else a wall already known to be missing is reported twice
+        for item in objects:
+            if item.closed:
+                builder.check_leaks(item, rasters[item.id], rigid)
+    if builder.problems:
+        raise GeometryError(builder.problems)
+    return BuiltGeometry(
+        grid=builder.grid,
+        rigid_cells=rigid,
+        membranes=faces,
+        cpml_cells=cpml_cells if absorbing else 0,
+        absorbing=absorbing,
+        report=GeometryReport(
+            size=builder.size,
+            objects=tuple(builder.report_object(item, rasters[item.id]) for item in objects),
+            membranes=tuple(membrane_reports),
+            warnings=tuple(builder.warnings),
+        ),
+    )
