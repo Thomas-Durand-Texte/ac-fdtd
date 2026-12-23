@@ -35,13 +35,13 @@ only inexact, such as a wall of 1.5 cells, is a warning in the report.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
 import numpy as np
 
-from .boundaries import FACES
+from .boundaries import FACES, admittance_from_absorption
 from .grid import Grid
 from .membrane import MembraneFaces, membrane_faces
 
@@ -564,6 +564,8 @@ class BuiltGeometry:
     Attributes:
         grid: Includes the absorbing layer.
         rigid_cells: The mask of solid cells, plugs included.
+        obstacle_admittance: For the solver's argument of that name, or ``None`` when no object
+            absorbs: it costs 8 bytes per cell.
         membranes: For ``add_membrane``, by the ``id`` of each membrane.
         cpml_cells, absorbing: For the solver's ``AbsorbingBoundary``: its ``thickness`` and
             ``faces``. The grid is padded for exactly these, so give the solver no others.
@@ -572,6 +574,7 @@ class BuiltGeometry:
 
     grid: Grid
     rigid_cells: np.ndarray
+    obstacle_admittance: np.ndarray | None
     membranes: dict[str, MembraneFaces]
     cpml_cells: int
     absorbing: tuple[tuple[int, int], ...]
@@ -870,6 +873,7 @@ def build_geometry(
     membranes: Sequence[Membrane] = (),
     cpml_cells: int = 0,
     absorbing: tuple[tuple[int, int], ...] = FACES,
+    absorption: Mapping[str, float] | None = None,
 ) -> BuiltGeometry:
     """Rasterise objects and membranes on a grid of spacing ``dx``.
 
@@ -883,6 +887,10 @@ def build_geometry(
         membranes: Each with its own ``id`` too.
         cpml_cells: Thickness of the absorbing layer, added around the physical domain.
         absorbing: The ``(axis, side)`` pairs it is added on, all six by default.
+        absorption: Normal-incidence absorption coefficient of the surface of some objects, by
+            ``id``; the others are rigid. Where objects overlap, the last one listed gives its own
+            to the cells they share. Membranes stay rigid, whatever their host. It has no effect in
+            the absorbing layer.
 
     Raises:
         GeometryError: With every problem found.
@@ -902,6 +910,10 @@ def build_geometry(
             [f"the id {n!r} is used twice" for n in sorted(set(names)) if names.count(n) > 1]
         )
 
+    absorption = {name: admittance_from_absorption(a) for name, a in (absorption or {}).items()}
+    if unknown_ids := set(absorption) - {item.id for item in objects}:
+        raise ValueError(f"absorption is given for {sorted(unknown_ids)}, which are not objects")
+
     builder = _Builder(size, dx, cpml_cells, absorbing)
     rigid = np.zeros(builder.grid.shape, dtype=bool)
     rasters: dict[str, _Raster] = {}
@@ -909,6 +921,12 @@ def build_geometry(
         raster = rasters[item.id] = builder.rasterise(item)
         builder.check_object(item, raster)
         rigid[raster.window] |= raster.solid
+    admittance = None
+    if any(absorption.values()):
+        admittance = np.zeros(builder.grid.shape)
+        for item in objects:  # the rigid ones too: they may cover one that absorbs
+            raster = rasters[item.id]
+            admittance[raster.window][raster.solid] = absorption.get(item.id, 0.0)
 
     faces: dict[str, MembraneFaces] = {}
     membrane_reports = []
@@ -934,6 +952,8 @@ def build_geometry(
             builder.problems.append(f"{membrane.id}: it overlaps {', '.join(others)}")
             continue
         plugs[membrane.id] = cells
+        if admittance is not None:
+            admittance[plug] = 0.0  # the solvers refuse a membrane that absorbs
         try:
             found = membrane_faces(rigid, plug, membrane.face.axis, membrane.face.sign, dx)
         except ValueError as error:
@@ -954,6 +974,7 @@ def build_geometry(
     return BuiltGeometry(
         grid=builder.grid,
         rigid_cells=rigid,
+        obstacle_admittance=admittance,
         membranes=faces,
         cpml_cells=cpml_cells if absorbing else 0,
         absorbing=absorbing,

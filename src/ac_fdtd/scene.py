@@ -15,6 +15,11 @@ one :class:`SceneError`. Each has the place in the JSON, what is wrong and how t
 
 An unknown key is an error too: a misspelt optional field would otherwise be ignored in silence.
 
+**Absorption** coefficients are at *normal incidence*, between 0 (rigid) and 1. The value in a table
+of materials is usually for sound from all directions, and higher: a surface of 0.15 here has 0.25
+there. Use :func:`ac_fdtd.boundaries.random_incidence_absorption` to compare. Walls must be given
+one, and a rigid room must say 0: nothing in it takes energy out, so its sound never decays.
+
 **What is not checked here** is all that needs the grid: objects out of the domain, leaks, walls
 thinner than a cell, memory and time. ``drive.params`` is for the driver, which checks it itself.
 
@@ -35,6 +40,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from .boundaries import WallAdmittances, admittance_from_absorption
 from .geometry import Baffle, Box, Cylinder, Disc, Membrane, Rect, Side, SolidBox, Sphere
 from .medium import AIR, Medium
 
@@ -59,6 +65,7 @@ __all__ = [
     "Scene",
     "SceneError",
     "SceneIssue",
+    "SceneObject",
     "Scheme",
     "Sine",
     "Source",
@@ -91,8 +98,8 @@ _ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,63}")
 
 
 class Boundary(StrEnum):
-    ABSORBING = "absorbing"
-    RIGID = "rigid"
+    OPEN = "open"
+    ROOM = "room"
 
 
 class Scheme(StrEnum):
@@ -176,12 +183,24 @@ class SceneError(ValueError):
 
 @dataclass(frozen=True)
 class Domain:
-    """``absorbing_faces`` is empty for a rigid room, and ``cpml_cells`` is then 0."""
+    """What is around the air.
+
+    ``open_faces`` let the sound out, through a layer of ``cpml_cells``; there are none for a room,
+    and ``cpml_cells`` is then 0. ``wall_absorption`` has the other faces, in the order of ``Side``.
+    """
 
     size_m: tuple[float, float, float]
     boundary: Boundary
     cpml_cells: int
-    absorbing_faces: tuple[Side, ...]
+    open_faces: tuple[Side, ...]
+    wall_absorption: Mapping[Side, float]
+
+    @property
+    def walls(self) -> WallAdmittances:
+        """The absorption of the walls as the solvers take it; 0 on the open faces."""
+        return WallAdmittances(
+            *(admittance_from_absorption(self.wall_absorption.get(side, 0.0)) for side in Side)
+        )
 
 
 @dataclass(frozen=True)
@@ -245,6 +264,14 @@ class Drive:
 
 
 @dataclass(frozen=True)
+class SceneObject:
+    """An object and the absorption coefficient of its surface."""
+
+    shape: SolidBox | Box | Cylinder | Sphere | Baffle
+    absorption: float
+
+
+@dataclass(frozen=True)
 class Speaker:
     """``membrane.id`` is the speaker's ``id``."""
 
@@ -297,7 +324,7 @@ class Scene:
     backend: Backend
     dtype: Dtype
     duration_s: float
-    objects: tuple[SolidBox | Box | Cylinder | Sphere | Baffle, ...]
+    objects: tuple[SceneObject, ...]
     speakers: tuple[Speaker, ...]
     sources: tuple[Source, ...]
     mics: tuple[Mic, ...]
@@ -319,9 +346,11 @@ ANNOTATED_EXAMPLE = """\
   "name": "closed-box-woofer",          // letters, digits, _ - . only; optional
   "domain": {
     "size_m": [1.0, 0.8, 0.8],          // the air simulated; positions are from its corner 0,0,0
-    "boundary": "absorbing",            // absorbing (open air) | rigid (a closed room)
-    "cpml_cells": 10,                   // absorbing only: thickness of the layer, outside size_m
-    "absorbing_faces": ["-x", "+x", "-y", "+y", "-z", "+z"]  // absorbing only; the others are rigid
+    "boundary": "open",                 // open (sound leaves) | room (six walls)
+    "open_faces": ["-x", "+x", "-y", "+y", "+z"],  // open only; the others are walls
+    "cpml_cells": 10,                   // open only: thickness of the layer around, outside size_m
+    "wall_absorption": { "-z": 0.1 }    // needed for each wall, here the floor: 0 rigid, up to 1;
+                                        // at normal incidence. One number is for all walls: 0.1
   },
   "grid": {
     "f_max_hz": 2000,                   // highest frequency of interest
@@ -344,6 +373,7 @@ ANNOTATED_EXAMPLE = """\
     { "id": "cabinet", "type": "box",
       "min_m": [0.2, 0.2, 0.2], "max_m": [0.5, 0.6, 0.6],  // outer corners
       "wall_m": 0.02,                   // taken inwards
+      "absorption": 0.05,               // any object: its surface, as wall_absorption; 0 by default
       "open_faces": [] },               // sides with no wall, such as ["-x"]
     { "id": "block", "type": "solid_box", "min_m": [0.8, 0.0, 0.0], "max_m": [0.9, 0.1, 0.1] },
     { "id": "pillar", "type": "cylinder",
@@ -436,6 +466,14 @@ def _positive(value: Any) -> float:
     number = _number(value)
     if number <= 0.0:
         raise _Bad(f"{_show(value)} is not positive", "give a number above 0")
+    return number
+
+
+def _absorption(value: Any) -> float:
+    number = _number(value)
+    if not 0.0 <= number <= 1.0:
+        hint = f"write {number / 100:g}" if 1.0 < number <= 100.0 else "0 is rigid"
+        raise _Bad(f"{_show(value)} is not from 0 to 1", hint)
     return number
 
 
@@ -583,6 +621,9 @@ class _Reader:
     def has(self, key: str) -> bool:
         return key in self._value
 
+    def is_dict(self, key: str) -> bool:
+        return isinstance(self._value.get(key), dict)
+
     def take(self, key: str, convert: Convert, default: Any = _REQUIRED) -> Any:
         self._asked.append(key)
         if key not in self._value:
@@ -645,19 +686,48 @@ class _Reader:
 
 def _read_domain(node: _Reader) -> Domain | None:
     size = node.take("size_m", _list_of(_positive, count=3))
-    boundary = node.take("boundary", _one_of(Boundary), Boundary.ABSORBING)
+    boundary = node.take("boundary", _one_of(Boundary), Boundary.OPEN)
     cells, faces = 0, ()
-    if boundary is Boundary.ABSORBING:
+    if boundary is Boundary.OPEN:
         cells = node.take("cpml_cells", _integer(1, MAX_CPML_CELLS), 10)
-        faces = node.take("absorbing_faces", _faces(), tuple(Side))
+        faces = node.take("open_faces", _faces(), tuple(Side))
         if faces == ():
-            node.report("absorbing_faces", "it is empty", 'use "boundary": "rigid" instead')
-    elif boundary is Boundary.RIGID:
-        for key in ("cpml_cells", "absorbing_faces"):
+            node.report("open_faces", "it is empty", 'use "boundary": "room" instead')
+    elif boundary is Boundary.ROOM:
+        for key in ("cpml_cells", "open_faces"):
             if node.has(key):
                 node.take(key, lambda value: value)
-                node.report(key, "a rigid boundary has no absorbing layer", "remove it")
-    return node.build(lambda: Domain(size, boundary, cells, faces))
+                node.report(key, "a room has no open face", 'remove it, or use "boundary": "open"')
+    absorption: dict[Side, float] = {}
+    if boundary is None or not faces and boundary is Boundary.OPEN:
+        # Which faces are walls is not known. The error is reported already; the keys are right.
+        for key in ("cpml_cells", "open_faces", "wall_absorption"):
+            node.take(key, lambda value: value, None)
+    else:
+        absorption = _read_wall_absorption(node, [side for side in Side if side not in faces])
+    return node.build(lambda: Domain(size, boundary, cells, faces, absorption))
+
+
+def _read_wall_absorption(node: _Reader, walls: Sequence[Side]) -> dict[Side, float]:
+    """One number for all the walls, or an object with one for each."""
+    key = "wall_absorption"
+    if not walls:
+        if node.has(key):
+            node.take(key, lambda value: value)
+            node.report(key, "all the faces are open", 'remove it, or list fewer "open_faces"')
+        return {}
+    if not node.has(key):
+        node.take(key, lambda value: value, None)
+        names = ", ".join(walls)
+        node.report(key, f"it is missing, for the walls {names}", "give 0 for rigid walls, up to 1")
+        return {}
+    if not node.is_dict(key):
+        value = node.take(key, _absorption)
+        return {} if value is None else dict.fromkeys(walls, value)
+    each = node.child(key)
+    found = {side: each.take(side.value, _absorption) for side in walls}
+    each.close()
+    return found
 
 
 def _read_grid(node: _Reader) -> GridSpec | None:
@@ -671,7 +741,13 @@ def _read_grid(node: _Reader) -> GridSpec | None:
     return node.build(lambda: GridSpec(f_max, points, dx))
 
 
-def _read_object(node: _Reader) -> SolidBox | Box | Cylinder | Sphere | Baffle | None:
+def _read_object(node: _Reader) -> SceneObject | None:
+    absorption = node.take("absorption", _absorption, 0.0)
+    shape = _read_shape(node)  # it ends the reading of the node, so the absorption comes before
+    return None if shape is None else SceneObject(shape, absorption)
+
+
+def _read_shape(node: _Reader) -> SolidBox | Box | Cylinder | Sphere | Baffle | None:
     name = node.take("id", _identifier)
     kind = node.take("type", _one_of(ObjectType))
     if kind is None:

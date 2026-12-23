@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from ac_fdtd import scene as scene_module
+from ac_fdtd.boundaries import WallAdmittances, admittance_from_absorption
 from ac_fdtd.geometry import (
     Baffle,
     Box,
@@ -22,6 +23,8 @@ from ac_fdtd.geometry import (
     lattice_dx,
 )
 from ac_fdtd.medium import AIR, Medium
+from ac_fdtd.membrane import PrescribedVelocity
+from ac_fdtd.scalar import ScalarFDTD
 from ac_fdtd.scene import (
     ANNOTATED_EXAMPLE,
     Axis,
@@ -39,6 +42,7 @@ from ac_fdtd.scene import (
     Quantity,
     Samples,
     SceneError,
+    SceneObject,
     Scheme,
     Sine,
     Source,
@@ -46,6 +50,7 @@ from ac_fdtd.scene import (
     example_scene,
     load_scene,
 )
+from ac_fdtd.sources import gaussian_pulse
 
 MINIMAL = {
     "schema": "ac-fdtd-scene/1",
@@ -88,12 +93,15 @@ def _issue(source, **options) -> str:
 def test_the_example_becomes_what_it_says():
     scene = load_scene(example_scene())
     assert scene.name == "closed-box-woofer"
-    assert scene.domain == Domain((1.0, 0.8, 0.8), Boundary.ABSORBING, 10, tuple(Side))
+    open_faces = tuple(side for side in Side if side is not Side.Z_MIN)
+    floor = {Side.Z_MIN: 0.1}
+    assert scene.domain == Domain((1.0, 0.8, 0.8), Boundary.OPEN, 10, open_faces, floor)
     assert scene.grid == GridSpec(2000.0, 8.0, None)
     assert scene.medium == Medium(343.0, 1.204) and scene.air_absorption is False
     assert (scene.scheme, scene.backend) == (Scheme.PRESSURE_ONLY, Backend.AUTO)
     assert (scene.dtype, scene.duration_s) == (Dtype.FLOAT64, 0.02)
-    assert scene.objects == (
+    assert [item.absorption for item in scene.objects] == [0.05, 0.0, 0.0, 0.0, 0.0]
+    assert tuple(item.shape for item in scene.objects) == (
         Box("cabinet", (0.2, 0.2, 0.2), (0.5, 0.6, 0.6), 0.02),
         SolidBox("block", (0.8, 0.0, 0.0), (0.9, 0.1, 0.1)),
         Cylinder("pillar", 2, (0.8, 0.7), 0.05, (0.0, 0.8)),
@@ -114,16 +122,49 @@ def test_the_example_becomes_what_it_says():
 def test_the_example_can_be_built():
     """It is what an agent starts from, so it must be right beyond its form."""
     scene = load_scene(example_scene())
-    built = build_geometry(
-        scene.domain.size_m,
-        lattice_dx(scene.grid.f_max_hz, [0.02], scene.medium.sound_speed),
-        scene.objects,
-        [speaker.membrane for speaker in scene.speakers],
-        scene.domain.cpml_cells,
-    )
+    built = _build(scene)
     assert built.report.warnings == ()
     for item in (*scene.sources, *scene.mics):
         built.to_grid(item.position_m)
+
+
+def _build(scene):
+    return build_geometry(
+        scene.domain.size_m,
+        lattice_dx(scene.grid.f_max_hz, [0.02], scene.medium.sound_speed),
+        [item.shape for item in scene.objects],
+        [speaker.membrane for speaker in scene.speakers],
+        scene.domain.cpml_cells,
+        tuple((side.axis, int(side.sign > 0)) for side in scene.domain.open_faces),
+        {item.shape.id: item.absorption for item in scene.objects},
+    )
+
+
+def test_a_room_with_absorption_goes_silent_and_a_rigid_one_does_not():
+    """From the scene to the solver: the box, its membrane and the walls, all in one room."""
+    scene = _with("domain", {"size_m": [1, 0.8, 0.8], "boundary": "room", "wall_absorption": 0.3})
+    scene["grid"] = {"f_max_hz": 800}
+    scene["grid"]["points_per_wavelength"] = 8
+    levels = []
+    for change in ({}, {"walls": 0, "objects": 0.3}, {"walls": 0, "objects": 0}):
+        for item in scene["objects"]:
+            item["absorption"] = change.get("objects", 0)
+        scene["domain"]["wall_absorption"] = change.get("walls", 0.3)
+        read = load_scene(scene)
+        built = _build(read)
+        solver = ScalarFDTD(
+            built.grid,
+            read.medium,
+            walls=read.domain.walls,
+            rigid_cells=built.rigid_cells,
+            obstacle_admittance=built.obstacle_admittance,
+        )
+        pulse = gaussian_pulse(40, solver.dt, 1500.0)
+        solver.add_membrane(built.membranes["woofer"], PrescribedVelocity(pulse, solver.dt))
+        solver.run(1500)
+        air = solver.p[5:-5, 1:3, 1:-1]  # away from the box
+        levels.append(float((air - air.mean()).std()))
+    assert levels[0] < 1e-2 * levels[2] and levels[1] < 0.5 * levels[2]
 
 
 def test_the_example_shows_every_key_and_every_choice(monkeypatch):
@@ -145,7 +186,8 @@ def test_the_example_shows_every_key_and_every_choice(monkeypatch):
 def test_the_defaults():
     scene = load_scene(MINIMAL)
     assert scene.name == "scene" and scene.medium == AIR and scene.air_absorption is False
-    assert scene.domain == Domain((1.0, 1.0, 1.0), Boundary.ABSORBING, 10, tuple(Side))
+    assert scene.domain == Domain((1.0, 1.0, 1.0), Boundary.OPEN, 10, tuple(Side), {})
+    assert scene.domain.walls.is_rigid
     assert scene.grid == GridSpec(1000.0, 8.0, None)
     assert (scene.scheme, scene.backend) == (Scheme.PRESSURE_ONLY, Backend.AUTO)
     assert scene.dtype is Dtype.FLOAT64 and scene.limits == Limits(None, None)
@@ -173,21 +215,27 @@ SAMPLES = {"waveform": "samples", "amplitude_m3_s": 2, "samples": [0, 1, -1], "s
 ALTERNATIVES = [
     {**MINIMAL, "objects": [TUBE], "speakers": [RECT_AND_DRIVER]},
     {**MINIMAL, "sources": [{"id": "a", "position_m": [0, 0, 0], "input": SAMPLES}]},
-    {**MINIMAL, "domain": {"size_m": [1, 1, 1], "boundary": "rigid"}},
+    {**MINIMAL, "domain": {"size_m": [1, 1, 1], "boundary": "room", "wall_absorption": 0.36}},
     {**MINIMAL, "grid": {"f_max_hz": 1000, "dx_m": 0.01}},
 ]
 
 
 def test_the_alternatives():
-    tube, samples, rigid, spacing = map(load_scene, ALTERNATIVES)
-    assert tube.objects == (Cylinder("tube", 0, (0.5, 0.5), 0.2, (0, 1), 0.05, (False, True)),)
+    tube, samples, room, spacing = map(load_scene, ALTERNATIVES)
+    shape = Cylinder("tube", 0, (0.5, 0.5), 0.2, (0, 1), 0.05, (False, True))
+    assert tube.objects == (SceneObject(shape, 0.0),)
     (speaker,) = tube.speakers
     assert speaker.membrane.shape == Rect(0.1, 0.2)
     assert speaker.drive.driver == "ac-loudspeaker/ts"
     assert speaker.drive.params == RECT_AND_DRIVER["drive"]["params"]  # untouched
     assert speaker.drive.input == LogSweep(2.83, 20.0, 900.0, 0.5)
     assert samples.sources[0].input == Samples(2.0, 8000.0, (0.0, 1.0, -1.0), None)
-    assert rigid.domain == Domain((1.0, 1.0, 1.0), Boundary.RIGID, 0, ())
+    absorption = dict.fromkeys(Side, 0.36)
+    assert room.domain == Domain((1.0, 1.0, 1.0), Boundary.ROOM, 0, (), absorption)
+    assert room.domain.walls == WallAdmittances.from_absorption(0.36)
+    each = {side.value: i / 10 for i, side in enumerate(Side)}
+    walls = load_scene(_with("domain.wall_absorption", each, ALTERNATIVES[2])).domain.walls
+    assert walls.values == tuple(admittance_from_absorption(i / 10) for i in range(6))
     assert spacing.grid.dx_m == 0.01
     without = _with("speakers.0.drive.input", ..., ALTERNATIVES[0])
     assert load_scene(without).speakers[0].drive.input is None
@@ -222,7 +270,14 @@ WRONG = [
     ("domain.size_m", [1, 0, 1], "domain.size_m[1]: 0 is not positive"),
     ("domain.size_m", "1 m", 'domain.size_m: "1 m" is not a list'),
     ("domain.cpml_cells", 10.5, "domain.cpml_cells: 10.5 is not a whole number from 1 to 64"),
-    ("domain.absorbing_faces", [], "domain.absorbing_faces: it is empty"),
+    ("domain.open_faces", [], "domain.open_faces: it is empty"),
+    ("domain.boundary", "rigid", 'domain.boundary: "rigid" is not one of open, room'),
+    ("domain.wall_absorption", ..., "domain.wall_absorption: it is missing, for the walls -z"),
+    ("domain.wall_absorption", {"-z": 30}, "-z: 30 is not from 0 to 1 (hint: write 0.3)"),
+    ("domain.wall_absorption", {"-z": 0, "+z": 0}, 'domain.wall_absorption: unknown key "+z"'),
+    ("domain.wall_absorption", {}, "domain.wall_absorption.-z: it is missing"),
+    ("domain.open_faces", ..., "domain.wall_absorption: all the faces are open"),
+    ("objects.0.absorption", -0.1, "objects[0].absorption: -0.1 is not from 0 to 1"),
     ("grid.f_max_hz", "2 kHz", 'grid.f_max_hz: "2 kHz" is not a number (hint: write it without'),
     ("grid.f_max_hz", True, "grid.f_max_hz: true is not a number"),
     ("grid.f_max_hz", None, "grid.f_max_hz: null is not a number"),
@@ -243,7 +298,7 @@ WRONG = [
     ("objects.1.type", "cube", 'objects[1].type: "cube" is not one of box, solid_box'),
     ("objects.0.max_m", [0.5, 0.1, 0.6], "objects[0].max_m[1]: 0.1 is not above min_m, 0.2, along"),
     ("objects.0.wall_m", 0.3, "objects[0]: cabinet: walls of 0.3 m leave no room inside"),
-    ("objects.1.wall_m", 0.01, 'objects[1]: unknown key "wall_m" (hint: known here: id, type'),
+    ("objects.1.wall_m", 0.01, 'objects[1]: unknown key "wall_m" (hint: known here: absorption'),
     ("objects.2.range_m", [0.8, 0.0], "objects[2].range_m: it goes from 0.8 to 0"),
     ("objects.2.axis", 2, "objects[2].axis: 2 is not one of x, y, z"),
     ("objects.2.capped_faces", ["+z"], "objects[2].capped_faces: a solid cylinder has no caps"),
@@ -273,8 +328,9 @@ def test_one_mistake_gives_one_error_at_its_place(path, value, expected):
 
 
 def test_the_errors_of_the_other_forms():
-    tube, samples, rigid, _ = ALTERNATIVES
-    assert "a rigid boundary has no" in _issue(_with("domain.cpml_cells", 4, rigid))
+    tube, samples, room, _ = ALTERNATIVES
+    assert "a room has no open face" in _issue(_with("domain.cpml_cells", 4, room))
+    assert "walls -x, +x, -y, +y, -z, +z" in _issue(_with("domain.wall_absorption", ..., room))
     signal = "sources.0.input."
     assert "it is empty" in _issue(_with(signal + "samples", [], samples))
     assert "samples: it is missing" in _issue(_with(signal + "samples", ..., samples))

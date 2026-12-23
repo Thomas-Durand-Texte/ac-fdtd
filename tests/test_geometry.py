@@ -124,6 +124,27 @@ def test_objects_overlap_as_a_union():
     np.testing.assert_array_equal(_solid(first, second), _solid(first) | _solid(second))
 
 
+def test_the_absorption_of_the_objects():
+    """Each object's own on its cells, the last one's where they overlap, none on a membrane."""
+    shelf = SolidBox("shelf", (0.8, 0.3, 0.2), (1.2, 0.9, 0.3))  # over the box's +x wall, partly
+    pillar = SolidBox("pillar", (1.1, 0.0, 0.0), (1.3, 0.2, 0.2))
+    membrane = Membrane("m", "cabinet", Side.X_MAX, (0.6, 0.5), Rect(0.2, 0.1))
+    objects = [CABINET, shelf, pillar]
+    given = {"cabinet": 0.36, "shelf": 0.75}
+    built = build_geometry(SIZE, DX, objects, [membrane], cpml_cells=2, absorption=given)
+    expected = np.zeros(built.grid.shape)
+    expected[_solid(CABINET, cpml_cells=2)] = (1 - 0.8) / (1 + 0.8)
+    expected[_solid(shelf, cpml_cells=2)] = (1 - 0.5) / (1 + 0.5)
+    expected[18:20, 12:16, 11:13] = 0.0
+    np.testing.assert_allclose(built.obstacle_admittance, expected, rtol=1e-12)
+    np.testing.assert_array_equal(built.rigid_cells, _solid(*objects, cpml_cells=2))
+    assert build_geometry(SIZE, DX, objects, absorption={"shelf": 0.0}).obstacle_admittance is None
+    with pytest.raises(ValueError, match="not objects"):
+        build_geometry(SIZE, DX, objects, absorption={"m": 0.1})
+    with pytest.raises(ValueError, match="absorption must be in"):
+        build_geometry(SIZE, DX, objects, absorption={"shelf": 1.1})
+
+
 # -- the absorbing layer ---------------------------------------------------------------------------
 
 
