@@ -40,9 +40,9 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from .boundaries import WallAdmittances, admittance_from_absorption
-from .geometry import Baffle, Box, Cylinder, Disc, Membrane, Rect, Side, SolidBox, Sphere
-from .medium import AIR, Medium
+from ..boundaries import WallAdmittances, admittance_from_absorption
+from ..geometry import Baffle, Box, Cylinder, Disc, Membrane, Rect, Side, SolidBox, Sphere
+from ..medium import AIR, Medium
 
 __all__ = [
     "ANNOTATED_EXAMPLE",
@@ -89,6 +89,10 @@ MAX_CPML_CELLS = 64
 #: Unknown keys reported for one object. Finding the closest known key is slow, and a scene of the
 #: maximum size can hold tens of thousands of keys.
 _MAX_UNKNOWN_KEYS = 10
+
+#: No length, frequency or time of a scene is larger, or smaller than its inverse. Within that, the
+#: products and quotients that give the size of the run stay finite.
+_LARGEST = 1e12
 
 #: Ids and names become file names and keys of the results, so no separator and no leading dot.
 _ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,63}")
@@ -459,6 +463,8 @@ def _number(value: Any) -> float:
         number = math.inf
     if not math.isfinite(number):
         raise _Bad("it is not a finite number", "give a finite number")
+    if number and not 1.0 / _LARGEST <= abs(number) <= _LARGEST:
+        raise _Bad(f"{_show(value)} is out of any useful range", "check the unit")
     return number
 
 

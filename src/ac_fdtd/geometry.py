@@ -61,6 +61,7 @@ __all__ = [
     "SolidBox",
     "Sphere",
     "build_geometry",
+    "build_size",
     "lattice_dx",
 ]
 
@@ -675,13 +676,18 @@ class _Builder:
         """Centres of the grid's cells, in cells from the origin of the physical domain."""
         return np.arange(self.grid.shape[axis])[window] + 0.5 - self.pads[axis][0]
 
-    def rasterise(self, item: _Object) -> _Raster:
+    def window(self, item: _Object) -> list[slice]:
+        """The cells of the bounding box of an object, cut at the edges of the grid."""
         window = []
-        for axis, (lo, hi) in enumerate(item.spans()):
+        for axis, span in enumerate(item.spans()):
             n, low = self.grid.shape[axis], self.pads[axis][0]
-            first = 0 if lo == -math.inf else math.floor(lo / self.dx) + low
-            last = n if hi == math.inf else math.ceil(hi / self.dx) + low
-            window.append(slice(min(max(first, 0), n), min(max(last, 0), n)))
+            # Cut first: an end may be infinite, or so far that it is once divided by dx.
+            first, last = (min(max(end / self.dx, -low), n - low) for end in span)
+            window.append(slice(math.floor(first) + low, math.ceil(last) + low))
+        return window
+
+    def rasterise(self, item: _Object) -> _Raster:
+        window = self.window(item)
         centres = [
             self.centres(axis, part).reshape([-1 if a == axis else 1 for a in range(3)])
             for axis, part in enumerate(window)
@@ -713,7 +719,13 @@ class _Builder:
             count, asked = int(np.count_nonzero(inside)), (hi - lo) / self.dx
             where = f"{item.id}: the wall from {lo:g} to {hi:g} m along {'xyz'[axis]}"
             if count == 0:
-                self.problems.append(f"{where} has no cell, it is {asked:.3g} cells thick")
+                # One cell thick or more, both its surfaces are on centres, which are then air.
+                needs = "a smaller dx"
+                if asked > 1.0 - _TOLERANCE:
+                    needs = "a shift of half a cell, or a dx that divides its position"
+                self.problems.append(
+                    f"{where} has no cell, it is {asked:.3g} cells thick: it needs {needs}"
+                )
             elif abs(count - asked) > _TOLERANCE * max(1.0, asked):
                 inexact.append(f"{where} is {asked:.3g} cells thick and becomes {count}")
         self.warnings += inexact
@@ -864,6 +876,35 @@ class _Builder:
                 np.unravel_index(cells, self.grid.shape), self.cells, self.pads, strict=True
             )
         )
+
+
+def build_size(
+    size: Point,
+    dx: float,
+    objects: Sequence[_Object] = (),
+    membranes: int = 0,
+    cpml_cells: int = 0,
+    absorbing: tuple[tuple[int, int], ...] = FACES,
+    absorption: bool = False,
+) -> tuple[Grid, int]:
+    """The grid :func:`build_geometry` would use and the bytes it would need at most, from numbers
+    only: nothing is allocated, whatever the size.
+
+    ``membranes`` is their number, ``absorption`` whether some object absorbs.
+    """
+    builder = _Builder(size, dx, cpml_cells, tuple(absorbing) if cpml_cells else ())
+    cells = builder.grid.n_cells
+    # The mask, and 8 bytes of admittance.
+    needed = cells * (1 + 8 * absorption)
+    making = 3 * cells if membranes else 0  # a plug, and two masks while its faces are sought
+    for item in objects:
+        window = math.prod(part.stop - part.start for part in builder.window(item))
+        # Two masks over its window, kept until the end, and a few more bytes while they are made:
+        # three distances in fp64 for a sphere, else masks.
+        needed += 2 * window
+        making = max(making, (26 if isinstance(item, Sphere) else 4) * window)
+    needed += making
+    return builder.grid, needed
 
 
 def build_geometry(

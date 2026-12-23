@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from ac_fdtd import scene as scene_module
 from ac_fdtd.boundaries import WallAdmittances, admittance_from_absorption
 from ac_fdtd.geometry import (
     Baffle,
@@ -50,6 +49,7 @@ from ac_fdtd.scene import (
     example_scene,
     load_scene,
 )
+from ac_fdtd.scene import schema as scene_module
 from ac_fdtd.sources import gaussian_pulse
 
 MINIMAL = {
@@ -283,6 +283,8 @@ WRONG = [
     ("grid.f_max_hz", None, "grid.f_max_hz: null is not a number"),
     ("grid.f_max_hz", float("nan"), "grid.f_max_hz: it is not a finite number"),
     ("grid.f_max_hz", 10**400, "grid.f_max_hz: it is not a finite number"),
+    ("grid.f_max_hz", 1e13, "grid.f_max_hz: 10000000000000.0 is out of any useful range"),
+    ("run.duration_s", 1e-13, "run.duration_s: 1e-13 is out of any useful range"),
     ("grid.points_per_wavelength", 1.5, "grid.points_per_wavelength: 1.5 is less than 2"),
     ("grid.dx_m", 0.01, "grid.dx_m: points_per_wavelength sets dx already"),
     ("medium.air_absorption", "false", 'medium.air_absorption: "false" is not true or false'),
