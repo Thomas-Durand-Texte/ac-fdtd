@@ -4,7 +4,7 @@ The stable state file: where the project is, what is known to work, what is not 
 and what to do next. [`PROGRESS.md`](PROGRESS.md) is the append-only log of what was measured
 and when; this file is the current picture and gets rewritten.
 
-**Last updated:** after M9 (membranes validated). 756 tests pass, `ruff` clean.
+**Last updated:** after M9 (membranes validated). 773 tests pass, `ruff` clean.
 
 ---
 
@@ -19,7 +19,7 @@ and when; this file is the current picture and gets rewritten.
 | Walls | Rigid, locally reacting real admittance, impedance-matched; from an absorption coefficient or directly |
 | Free field | Graded matched absorbing layer, any subset of the six faces |
 | Air | ISO 9613-1: classical + O₂ + N₂ relaxation, from temperature / humidity / pressure |
-| Membrane | A rigid piston through a wall of either 3D scheme (p–v, pressure-only), NumPy or C, prescribed or coupled to a driver model (`add_membrane`); the driver must be built with `dt=solver.dt`. Validated (M9, `scripts/validate_membranes.py`): at 5 mm, 0.7 % of Rayleigh's integral, and `fc` and `Qtc` in a closed box within 1.5 % of Thiele-Small; no energy gained over 2 s |
+| Membrane | A rigid piston through a wall of either 3D scheme (p–v, pressure-only), NumPy, C or (p–v only) Torch, prescribed or coupled to a driver model (`add_membrane`); the driver must be built with `dt=solver.dt`. Validated (M9, `scripts/validate_membranes.py`): at 5 mm, 0.7 % of Rayleigh's integral, and `fc` and `Qtc` in a closed box within 1.5 % of Thiele-Small; no energy gained over 2 s |
 | Sources | Band-limited impulse, Gaussian pulse, soft volume source, deconvolution; prescribed (hard) pressure/velocity sources with a time window (`add_prescribed_source`, reference backend) |
 | Receivers | Pressure probes on all backends; velocity probes on the reference |
 | Analysis | Schroeder decay, TR20/TR30, EDT, C50, octave bands, Sabine/Eyring, Schroeder frequency |
@@ -122,8 +122,9 @@ records them again with `uv run python tests/golden/golden_cases.py`. Done once:
 cases, when solid cells inside the CPML shell became rigid (they acted as a p = 0 surface).
 
 **Rigid obstacles (3D p–v).** `AcousticFDTD(rigid_cells=…)` is the 2D mask below with one more axis:
-energy exact, equal to `ScalarFDTD` with the same mask to round-off. `CAcousticFDTD(rigid_cells=…)` takes it too, bit-identical in fp64 (to round-off with a
-layer or air absorption, as without a mask). The Torch backend does not yet.
+energy exact, equal to `ScalarFDTD` with the same mask to round-off. `CAcousticFDTD(rigid_cells=…)` takes it too,
+bit-identical in fp64 (to round-off with a layer or air absorption, as without a mask). `TorchAcousticFDTD(rigid_cells=…)`
+too: bit-identical on the CPU in fp64, layer and air included.
 
 **Memory of a mask.** The masks built from `rigid_cells` take one byte per face or cell in every
 backend: about 3 bytes per cell in the 3D NumPy schemes and 4 in the C scalar kernel (32 before, in
@@ -158,8 +159,11 @@ solver.recorded_membrane(number).velocity
 - `CAcousticFDTD` and `CScalarFDTD` take the same call and give the same bits as their reference in
   fp64 (`tests/test_c_backend_membrane.py`). The driver stays in Python, so the kernel returns after
   every step: about 10 µs per step, plus the driver's own time, which can dominate on a small grid.
-- No Torch yet. The force always comes from both sides, so a driver that models its own rear box
-  must not be used: mesh the box.
+- `TorchAcousticFDTD` takes it as well: bit-identical on the CPU in fp64, fp32 and approximate on a GPU
+  (`tests/test_torch_membrane.py`). The GPU is waited for once per step, about 0.6 ms on the M2 Ultra,
+  so there the C kernel is the faster choice. No pressure-only scheme and no CPML in Torch.
+- The force always comes from both sides, so a driver that models its own rear box must not be used:
+  mesh the box.
 
 **Rigid obstacles (2D).** `AcousticFDTD2D` takes `rigid_cells`, a boolean mask of solid cells. Each
 velocity face touching a solid is held at zero (`v·n = 0`) before the pressure update reads it, so
@@ -168,8 +172,7 @@ unchanged (`tests/test_obstacles2d.py`: energy conserved with an obstacle, a bar
 side, a shadow forms). The front end voxelises geometry (e.g. a Helmholtz resonator) into this mask.
 The compiled 2D kernel takes the mask too (`CAcousticFDTD2D(rigid_cells=…)`): two extra 0/1-masking
 sweeps per step, skipped when there is none, parity-tested against the reference including an
-obstacle in an absorbing room (`tests/test_c_backend_2d.py`). Not yet: the mask on the 3D / Torch
-kernels or a 3D mask. Absorbing masked surfaces exist in 2D scalar form (T008:
+obstacle in an absorbing room (`tests/test_c_backend_2d.py`). Not yet: a 2D Torch kernel. Absorbing masked surfaces exist in 2D scalar form (T008:
 `ScalarFDTD2D(obstacle_admittance=…)`, ξ per solid cell, folded into the wall `a` terms; equal to an
 outer wall of the same ξ to 1e-12; T009: `CScalarFDTD2D` takes the same keyword, merged in Python
 into its wall table, bit-identical in fp64); `AcousticFDTD2D` does not take it yet. The same in 3D

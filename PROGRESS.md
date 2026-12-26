@@ -878,6 +878,23 @@ The control shows that the check can fail, and what is at stake: one step of del
 the driver, 34 µs here, is enough to make the simulation blow up. It grows slowly at first: after 0.6 s it had
 risen by only 0.1 %, so a short run would have hidden it.
 
+### Membranes on the PyTorch backend
+
+`TorchAcousticFDTD` takes solids and membranes. On the CPU in fp64 it gives the reference's bits, with
+impedance walls, the absorbing layer or air absorption. Air absorption differed in the last digit before:
+Python's `sum()` rounds its own floats and NumPy's differently.
+
+The drivers run on the host, so the GPU is waited for once per step. Milliseconds per step in fp32, 40
+steps each, on an M2 Ultra **that was busy with other work**, so only the order of size counts:
+
+| Cells | Torch MPS, no membrane | Torch MPS, membrane | C, membrane |
+| --- | --- | --- | --- |
+| 40³ | 0.28 | 0.85 | 0.43 |
+| 128³ | 1.61 | 2.29 | 1.24 |
+
+The wait is about 0.6 ms whatever the grid. The C kernel stays the faster one on this machine; the
+Torch one is for a machine with a CUDA device, where it has not been run.
+
 ### Next
 
-Membranes on the PyTorch backend, then in the front end.
+Membranes in the front end.

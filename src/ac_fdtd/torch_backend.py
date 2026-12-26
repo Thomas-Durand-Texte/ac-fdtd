@@ -28,10 +28,19 @@ Everything that decides *what* the scheme does — wall coefficients, layer prof
 strengths, the time step — is computed by the same shared functions the NumPy backend uses.
 Only the ten lines that move numbers are written twice. That is the part parity tests can
 police; a second copy of the physics would not be.
+
+Membranes
+---------
+Their drivers are Python objects on the host, so each step has to wait for the device once, to copy
+the pressures against the membranes back. That gives up the queue a GPU works from: on a small grid
+the wait is most of the step. It is one wait per step however many membranes there are. The force is
+then summed by the :func:`~ac_fdtd.membrane.membrane_force` of the references, not on the device, so
+equal pressures give an equal force.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import math
 
 import numpy as np
@@ -47,6 +56,8 @@ from .boundaries import (
 )
 from .grid import Grid, max_stable_time_step
 from .medium import AIR, Medium
+from .membrane import MembraneDriver, MembraneFaces, MembraneRecord, membrane_force
+from .scheme import AcousticFDTD
 
 __all__ = ["TorchAcousticFDTD", "available_devices", "synchronize"]
 
@@ -99,6 +110,8 @@ class TorchAcousticFDTD:
         walls: Wall admittances. Default rigid.
         absorbing_layer: Graded matched layer, for free field.
         air_absorption: Atmospheric conditions, or ``None`` for lossless air.
+        rigid_cells: Boolean mask of solid cells, a NumPy array of grid shape, as in the reference.
+            It takes 4 bytes per cell on the device, and one on the host.
     """
 
     def __init__(
@@ -111,6 +124,7 @@ class TorchAcousticFDTD:
         walls: WallAdmittances | None = None,
         absorbing_layer: AbsorbingLayer | None = None,
         air_absorption: AirAbsorption | None = None,
+        rigid_cells: np.ndarray | None = None,
     ) -> None:
         if not 0.0 < courant <= 1.0:
             raise ValueError(f"courant must be in (0, 1], got {courant}")
@@ -170,7 +184,11 @@ class TorchAcousticFDTD:
                     )
                 )
             self._relaxation_scratch = torch.empty(grid.shape, **options)
-        self._relaxation_target_scale = self.dt * sum(gain for _, _, _, gain in self._relaxation)
+        # NumPy floats, as in the reference: Python's sum() corrects the rounding of its own floats
+        # and not of these, and that last digit is the difference between equal and nearly equal.
+        self._relaxation_target_scale = float(
+            self.dt * sum(np.float64(gain) for _, _, _, gain in self._relaxation)
+        )
 
         self._pressure_damping = []
         self._velocity_damping = [[] for _ in _AXES]
@@ -194,6 +212,29 @@ class TorchAcousticFDTD:
                     for slab in to_tensor(edge_slabs(velocity_factors[component][axis], axis))
                 ]
 
+        # Solid cells: the reference's masks. The host keeps one copy, which add_membrane checks.
+        self._rigid_cells: np.ndarray | None = None
+        self._open: list[torch.Tensor] = []
+        if rigid_cells is not None:
+            rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
+            if rigid.shape != grid.shape:
+                raise ValueError(
+                    f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
+                )
+            self._rigid_cells = rigid
+            self._solid = torch.tensor(rigid, device=device)
+            self._open = [
+                ~(self._solid[_lower(axis)] | self._solid[_upper(axis)]) for axis in _AXES
+            ]
+
+        # Membranes, as in the reference. On the device: the cells against all of them, one after
+        # the other, and the moving faces of each. ``_gathered`` is where each one's pressures are
+        # in the small vector that comes back to the host.
+        self._membranes: list[tuple[MembraneFaces, MembraneDriver, list[tuple]]] = []
+        self._membrane_cells = torch.empty(0, device=device, dtype=torch.long)
+        self._membrane_faces: list[torch.Tensor] = []
+        self._gathered: list[MembraneFaces] = []
+
     @property
     def sample_rate(self) -> float:
         return 1.0 / self.dt
@@ -212,6 +253,27 @@ class TorchAcousticFDTD:
         self._sources.append(
             (flat, torch.as_tensor(np.asarray(signal), device=self.device, dtype=self.dtype))
         )
+
+    def add_membrane(self, faces: MembraneFaces, driver: MembraneDriver) -> int:
+        """As :meth:`ac_fdtd.scheme.AcousticFDTD.add_membrane`, above all in this: **the driver must
+        have been built with** ``dt=solver.dt``.
+
+        The device is then waited for once per step; see the module's notes.
+        """
+        # The checks and the bookkeeping are the reference's own code: it reads the grid, medium,
+        # dt, mask and membrane list, which this object has under the same names.
+        number = AcousticFDTD.add_membrane(self, faces, driver)
+        start, middle = self._membrane_cells.numel(), faces.front.size
+        cells = torch.as_tensor(np.concatenate([faces.front, faces.back]), device=self.device)
+        self._membrane_cells = torch.cat((self._membrane_cells, cells))
+        self._membrane_faces.append(torch.as_tensor(faces.faces, device=self.device))
+        place = start + np.arange(cells.numel())
+        self._gathered.append(dataclasses.replace(faces, front=place[:middle], back=place[middle:]))
+        return number
+
+    def recorded_membrane(self, membrane: int) -> MembraneRecord:
+        """Force, velocity and driver channels of a membrane, one sample per step."""
+        return AcousticFDTD.recorded_membrane(self, membrane)
 
     def add_pressure_receiver(self, point: tuple[float, float, float]) -> int:
         """Record pressure at ``point``. Samples stay on the device until :meth:`recorded_pressure`.
@@ -245,19 +307,50 @@ class TorchAcousticFDTD:
             offset = self._recording.shape[1] - n_steps
             indices = torch.as_tensor(self._receiver_indices, device=self.device, dtype=torch.long)
         for local_step in range(n_steps):
-            self.step()
+            try:
+                self.step()
+            except BaseException:
+                # A driver that raised, or Ctrl-C: drop the samples that were never computed.
+                if self._receiver_indices:
+                    self._recording = self._recording[:, : offset + local_step]
+                raise
             if self._receiver_indices:
                 self._recording[:, offset + local_step] = self.p.view(-1)[indices]
 
     def step(self) -> None:
         """Advance one time step, preserving the ``(p^n, v^{n-1/2})`` pairing."""
+        # The reference asks the drivers after its velocity update. Before it p^n is the same, and a
+        # driver that raises leaves the fields on a whole step.
+        membrane_velocities = self._ask_drivers() if self._membranes else []
         self._update_velocity()
         for axis in _AXES:
             self._damp(self.velocity[axis], self._velocity_damping[axis])
+        if self._rigid_cells is not None:
+            for axis in _AXES:
+                self.velocity[axis][_interior_faces(axis)] *= self._open[axis]
+        for (faces, _, _), index, velocity in zip(
+            self._membranes, self._membrane_faces, membrane_velocities, strict=True
+        ):
+            self.velocity[faces.axis].view(-1)[index] = faces.normal_sign * velocity
         self._update_pressure()
         self._damp(self.p, self._pressure_damping)
         self._inject_sources()
+        if self._rigid_cells is not None:
+            # For a source inside a solid, or a membrane more than one cell thick.
+            self.p.masked_fill_(self._solid, 0.0)
         self.step_index += 1
+
+    def _ask_drivers(self) -> list[float]:
+        """Hand each driver its ``F^n``, and return the ``u^{n+1/2}`` they answer."""
+        pressures = self.p.view(-1)[self._membrane_cells].cpu().numpy()  # the wait for the device
+        velocities = []
+        for (_, driver, samples), gathered in zip(self._membranes, self._gathered, strict=True):
+            force = membrane_force(pressures, gathered)
+            velocity = float(driver.step(force))
+            velocities.append(velocity)
+            record = getattr(driver, "record", None)
+            samples.append((force, velocity, dict(record()) if record is not None else {}))
+        return velocities
 
     @staticmethod
     def _damp(field: torch.Tensor, slabs) -> None:
@@ -316,7 +409,10 @@ class TorchAcousticFDTD:
                 flat[index] += self._source_coefficient * signal[self.step_index]
 
     def energy(self) -> float:
-        """Total acoustic energy, in joules, for the stored ``(p^n, v^{n-1/2})`` pairing."""
+        """Total acoustic energy, in joules, for the stored ``(p^n, v^{n-1/2})`` pairing.
+
+        The energy of the air: as in the reference, the faces of a membrane are left out.
+        """
         medium = self.medium
         cell_volume = self.grid.dx**3
 
@@ -328,6 +424,14 @@ class TorchAcousticFDTD:
         coupling = 0.0
         for axis in _AXES:
             component = self.velocity[axis]
+            moving = [
+                index
+                for (faces, _, _), index in zip(self._membranes, self._membrane_faces, strict=True)
+                if faces.axis == axis
+            ]
+            if moving:
+                component = component.clone()
+                component.view(-1)[torch.cat(moving)] = 0.0
             kinetic += 0.5 * medium.density * float(torch.sum(component * component))
             gradient = (self.p[_upper(axis)] - self.p[_lower(axis)]) / self.grid.dx
             coupling += float(torch.sum(component[_interior_faces(axis)] * gradient))

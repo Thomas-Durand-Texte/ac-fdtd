@@ -241,12 +241,14 @@ def _stopped(result, state, monkeypatch):
     """The results are those of a complete run, up to the step where it stopped."""
     assert read_status(result.run_dir) == result.status
     assert registry.active_runs() == ()
-    monkeypatch.undo()  # the solver by hand below must not be stopped too
+    results = load_results(result.run_dir)
+    # The solver by hand below must not be stopped too. From here on the list of active runs is the
+    # user's own again, so nothing may read it.
+    monkeypatch.undo()
     assert result.status.state is state
     step = result.status.step
     assert 0 < step < result.status.steps
     solver, _ = _by_hand()
-    results = load_results(result.run_dir)
     near = results.mics["near"]
     assert near.values.size == near.t.size == step
     np.testing.assert_array_equal(near.values, solver.recorded_pressure[0, :step])
