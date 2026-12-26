@@ -1,0 +1,22 @@
+{
+  "schema": "ac-fdtd-scene/1",
+  "name": "shorted-coil",
+  "domain": { "size_m": [0.6, 0.52, 0.48], "boundary": "room", "wall_absorption": 0 },
+  "grid": { "f_max_hz": 1500, "dx_m": 0.02 },
+  "scheme": "pressure-velocity",
+  "run": { "duration_s": 2.0 },
+  "objects": [
+    { "id": "cabinet", "type": "box", "wall_m": 0.02,
+      "min_m": [0.10, 0.10, 0.08], "max_m": [0.32, 0.36, 0.36] }
+  ],
+  "speakers": [
+    { "id": "woofer",
+      "membrane": { "host": "cabinet", "face": "+x", "centre_m": [0.23, 0.22], "disc_radius_m": 0.065 },
+      "drive": { "kind": "driver", "driver": "ac-loudspeaker/ts", "params": { "builtin": "syn165" } } }
+  ],
+  "sources": [
+    { "id": "clap", "position_m": [0.5, 0.45, 0.07],
+      "input": { "waveform": "gaussian_pulse", "amplitude_m3_s": 1e-4, "f_max_hz": 1500 } }
+  ],
+  "mics": []
+}

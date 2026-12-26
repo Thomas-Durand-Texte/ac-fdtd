@@ -1,0 +1,18 @@
+{
+  "schema": "ac-fdtd-scene/1",
+  "name": "closed-box",
+  "domain": { "size_m": [1.2, 1.0, 1.0], "boundary": "open", "cpml_cells": 12 },
+  "grid": { "f_max_hz": 500, "dx_m": 0.01 },
+  "run": { "duration_s": 0.12 },
+  "objects": [
+    { "id": "cabinet", "type": "box", "wall_m": 0.02,
+      "min_m": [0.36, 0.36, 0.36], "max_m": [0.60, 0.62, 0.64] }
+  ],
+  "speakers": [
+    { "id": "woofer",
+      "membrane": { "host": "cabinet", "face": "+x", "centre_m": [0.49, 0.50], "disc_radius_m": 0.065 },
+      "drive": { "kind": "driver", "driver": "ac-loudspeaker/ts", "params": { "builtin": "syn165" },
+                 "input": { "waveform": "gaussian_pulse", "amplitude_v": 0.1, "f_max_hz": 500 } } }
+  ],
+  "mics": [ { "id": "front", "position_m": [0.9, 0.49, 0.5] } ]
+}

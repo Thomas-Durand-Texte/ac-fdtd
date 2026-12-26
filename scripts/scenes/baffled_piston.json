@@ -1,0 +1,21 @@
+{
+  "schema": "ac-fdtd-scene/1",
+  "name": "baffled-piston",
+  "domain": { "size_m": [0.72, 0.8, 0.8], "boundary": "open", "cpml_cells": 32 },
+  "grid": { "f_max_hz": 2000, "dx_m": 0.01 },
+  "run": { "duration_s": 0.005 },
+  "objects": [
+    { "id": "wall", "type": "baffle", "axis": "x", "range_m": [0.08, 0.10] }
+  ],
+  "speakers": [
+    { "id": "piston",
+      "membrane": { "host": "wall", "face": "+x", "centre_m": [0.4, 0.4], "disc_radius_m": 0.065 },
+      "drive": { "kind": "velocity",
+                 "input": { "waveform": "gaussian_pulse", "amplitude_m_s": 0.1, "f_max_hz": 2000 } } }
+  ],
+  "mics": [
+    { "id": "axis-near", "position_m": [0.205, 0.405, 0.405] },
+    { "id": "axis-far", "position_m": [0.605, 0.405, 0.405] },
+    { "id": "oblique", "position_m": [0.405, 0.705, 0.405] }
+  ]
+}
