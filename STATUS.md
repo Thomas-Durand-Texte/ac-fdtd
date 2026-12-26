@@ -4,7 +4,7 @@ The stable state file: where the project is, what is known to work, what is not 
 and what to do next. [`PROGRESS.md`](PROGRESS.md) is the append-only log of what was measured
 and when; this file is the current picture and gets rewritten.
 
-**Last updated:** after M8. All nine planned milestones are done, 100 tests pass, `ruff` clean.
+**Last updated:** after M9 (membranes validated). 756 tests pass, `ruff` clean.
 
 ---
 
@@ -19,7 +19,7 @@ and when; this file is the current picture and gets rewritten.
 | Walls | Rigid, locally reacting real admittance, impedance-matched; from an absorption coefficient or directly |
 | Free field | Graded matched absorbing layer, any subset of the six faces |
 | Air | ISO 9613-1: classical + O₂ + N₂ relaxation, from temperature / humidity / pressure |
-| Membrane | A rigid piston through a wall of either 3D scheme (p–v, pressure-only), NumPy or C, prescribed or coupled to a driver model (`add_membrane`); the driver must be built with `dt=solver.dt` |
+| Membrane | A rigid piston through a wall of either 3D scheme (p–v, pressure-only), NumPy or C, prescribed or coupled to a driver model (`add_membrane`); the driver must be built with `dt=solver.dt`. Validated (M9, `scripts/validate_membranes.py`): at 5 mm, 0.7 % of Rayleigh's integral, and `fc` and `Qtc` in a closed box within 1.5 % of Thiele-Small; no energy gained over 2 s |
 | Sources | Band-limited impulse, Gaussian pulse, soft volume source, deconvolution; prescribed (hard) pressure/velocity sources with a time window (`add_prescribed_source`, reference backend) |
 | Receivers | Pressure probes on all backends; velocity probes on the reference |
 | Analysis | Schroeder decay, TR20/TR30, EDT, C50, octave bands, Sabine/Eyring, Schroeder frequency |

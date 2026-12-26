@@ -322,6 +322,8 @@ def coil(ax: plt.Axes) -> bool:
             )
             ax.plot(t, energy / energy[0], "--" if late else "-", label=name)
     ax.set(title="Shorted coil in a closed room", xlabel="time (s)", ylabel="energy (1 at first)")
+    # The control grows several hundred times: whole, it would flatten the curves that matter.
+    ax.set_ylim(0.0, 1.5)
     ax.legend()
     return passed
 

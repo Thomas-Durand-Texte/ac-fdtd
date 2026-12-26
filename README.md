@@ -110,6 +110,9 @@ with conditions and figures, is in [`PROGRESS.md`](PROGRESS.md).
 | Free-field monopole | spherical Green's function | **0.21 %** at 61 points/wavelength |
 | Wall reflection coefficient | `(1−ξ)/(1+ξ)` | within **0.005** of theory |
 | Air absorption | ISO 9613-1, 20–80 % RH | within **1.2 %** above 20 points/wavelength |
+| Piston in a wall | Rayleigh's integral | **0.2–0.7 %** at 5 mm |
+| Loudspeaker in a closed box | Thiele-Small formulas | `fc` and `Qtc` within **1.5 %** at 5 mm |
+| Same loudspeaker, coil shorted | energy can only fall | **no rise** over 2 s |
 | Reverberation time (TR30) | Sabine and Eyring | **4–8 %** of Eyring above the Schroeder frequency |
 
 The last row is the only one whose reference is not exact, and it is the interesting one: below

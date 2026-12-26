@@ -813,3 +813,71 @@ The performance question the repository set out to ask has an answer that is not
 one: the fastest thing on this machine is single-precision compiled C on the CPU, and the
 ranking is set by how many bytes a formulation moves rather than by how fast the hardware can
 move them.
+
+---
+
+## M9 — A loudspeaker in the grid
+
+A membrane is a plug of solid cells that moves as one rigid piston, driven by a loudspeaker model.
+Three checks against answers known from elsewhere, by `scripts/validate_membranes.py`. The limits of a
+pass were set before the full runs. Scenes in `scripts/scenes`, double precision, M2 Ultra,
+2026-12-26. All pass.
+
+![Membranes against theory](docs/figures/m9_membranes.svg)
+
+*Top: a piston in a wall, its pressure on the axis and its error as the grid gets finer. Bottom left:
+cone velocity per volt of a loudspeaker in a closed box. Bottom right: total energy with the coil
+shorted; the dashed control leaves the frame and reaches 747.*
+
+### A piston in a wall, against Rayleigh's integral
+
+The velocity is imposed, and the integral is summed over the grid's own staircased disc. Rms error:
+
+| Microphone | 20 mm | 10 mm | 5 mm (limit 1 %) |
+| --- | --- | --- | --- |
+| on the axis, near | 1.40 % | 0.45 % | **0.17 %** |
+| on the axis, far | 4.38 % | 1.57 % | **0.68 %** |
+| oblique | 1.74 % | 0.72 % | **0.35 %** |
+
+The error falls by 2.1 to 3.1 per halving of `dx`, not by the 4 of a second-order scheme. The likely
+remainder is the echo of the absorbing layer: in trials, a thinner one gave 2 to 4 % at 10 mm. Not
+separated here.
+
+### A loudspeaker in a closed box, against the Thiele-Small formulas
+
+The box and the air are the grid's; only the motor and the suspension are a model (a 165 mm woofer, 10.56 L).
+The formulas use the grid's own cone area, which is why their values change with `dx`.
+
+| `dx` | `fc`, grid | formula | off (limit 3 %) | `Qtc`, grid | formula | off (limit 5 %) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 20 mm | 82.08 Hz | 80.40 | +2.09 % | 0.784 | 0.801 | −2.12 % |
+| 10 mm | 77.56 Hz | 76.43 | +1.48 % | 0.738 | 0.749 | −1.49 % |
+| 5 mm | 81.23 Hz | 80.07 | +1.45 % | 0.784 | 0.796 | −1.48 % |
+
+**The 1.5 % that stays is the formula's, not the grid's.** The air spring of the box agrees within 0.1 %.
+What differs is the mass of air that moves with the cone: 1.40 g at 5 mm, against 1.81 g in the formula,
+which puts the cone in an infinite wall. The end of a plain tube, closer to this small box, carries about
+0.65 g per side instead of 0.90 g, so 1.3 g for both: the grid's value is the plausible one.
+
+At 10 mm the disc loses 6.6 % of its area to the staircase, and `fc` moves by 4 Hz. **The cone's area on
+the grid matters more than `dx` itself**; `ac-fdtd scene check` warns about it.
+
+### A shorted coil, against conservation of energy
+
+A clap in a closed room without losses, and the same loudspeaker with 0 V at its terminals. The air
+pushes the cone, the coil moves in its magnet and makes a current, and its resistance turns that into
+heat. Nothing gives energy, so the total (air, cone, suspension, coil) can only fall.
+
+| Run | Highest rise | Energy left after 2 s |
+| --- | --- | --- |
+| 20 mm | **0** | 0.791 |
+| 10 mm | **0** | 0.812 |
+| 20 mm, force one step late (control) | 750 | 747 |
+
+The control shows that the check can fail, and what is at stake: one step of delay between the air and
+the driver, 34 µs here, is enough to make the simulation blow up. It grows slowly at first: after 0.6 s it had
+risen by only 0.1 %, so a short run would have hidden it.
+
+### Next
+
+Membranes on the PyTorch backend, then in the front end.
