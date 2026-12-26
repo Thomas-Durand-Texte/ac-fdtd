@@ -51,6 +51,50 @@ uv sync --extra dev && uv run pytest      # 750+ tests
 uv sync --extra torch                     # optional GPU path; the C one needs only a compiler
 ```
 
+### A scene in a file
+
+A simulation can also be written in JSON and run with no code: objects of simple shapes, sources,
+speakers whose cone the air pushes back, microphones, in a room or in open air.
+
+```json
+{
+  "schema": "ac-fdtd-scene/1",
+  "name": "woofer-on-the-floor",
+  "domain": { "size_m": [1.2, 0.9, 0.8], "boundary": "open",
+              "open_faces": ["-x", "+x", "-y", "+y", "+z"], "wall_absorption": 0.1 },
+  "grid": { "f_max_hz": 1500, "dx_m": 0.025 },
+  "run": { "duration_s": 0.02 },
+  "objects": [
+    { "id": "cabinet", "type": "box", "wall_m": 0.025, "absorption": 0.05,
+      "min_m": [0.2, 0.3, 0.1], "max_m": [0.5, 0.6, 0.5] }
+  ],
+  "speakers": [
+    { "id": "woofer",
+      "membrane": { "host": "cabinet", "face": "+x", "centre_m": [0.45, 0.3], "rect_m": [0.15, 0.15] },
+      "drive": { "kind": "velocity",
+                 "input": { "waveform": "gaussian_pulse", "amplitude_m_s": 0.1, "f_max_hz": 1500 } } }
+  ],
+  "mics": [ { "id": "front", "position_m": [1.0, 0.45, 0.3] } ]
+}
+```
+
+```bash
+uv run ac-fdtd scene check scene.json     # can it run here? memory, time, mistakes
+uv run ac-fdtd scene run scene.json       # checks again, then runs it: results in runs/
+uv run ac-fdtd scene results runs/woofer-on-the-floor/<run>
+uv run ac-fdtd scene schema               # an example with every field explained
+```
+
+`check` estimates the memory before anything is allocated and refuses a scene too large for the
+machine; the limits can be set in `~/.config/ac-fdtd/limits.toml`. `run` stops at a warning unless it
+gets `--force`. `scene status <run>` follows a run from another terminal, and Ctrl-C stops it and
+keeps the results so far. Every command takes `--json`.
+
+Instead of a velocity, a speaker can have a driver that the air loads: a mass on a spring is built
+in, and other packages can add theirs through the entry points `ac_fdtd.drivers`.
+
+From Python: `load_scene`, `check`, `run` and `load_results` in `ac_fdtd.scene`.
+
 ---
 
 ## Does it work?
@@ -188,6 +232,10 @@ src/ac_fdtd/
   scalar.py       the pressure-only reference, the same scheme in two arrays
   cpml.py         the CFS-CPML open boundary of the pressure-only schemes
   dispersion.py   what the grid does to the speed of sound
+  scene/          simulations in JSON: read, checked, run, results on disk
+  geometry.py     shapes in metres to solid cells and membranes
+  membrane.py     cones that the air pushes back
+  cli.py          the ac-fdtd command
   room.py         the short path: a room, a source, an impulse response
   metrics.py      Schroeder, TR20/TR30, EDT, C50, Sabine, Eyring
   *2d.py          the 2D peers: scheme2d, scalar2d, boundaries2d, cpml2d, grid2d, analytic2d

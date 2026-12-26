@@ -15,6 +15,9 @@ dependencies = [
 dev = ["pytest>=8", "pytest-cov>=5", "ruff>=0.6"]
 torch = ["torch>=2.4"]
 
+[project.scripts]
+ac-fdtd = "ac_fdtd.cli:main"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

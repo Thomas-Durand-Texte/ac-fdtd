@@ -289,6 +289,7 @@ class _Job:
         write_json(self.folder / "scene.json", json.loads(self.scene.canonical_json))
         write_json(self.folder / "check.json", self.report.to_dict())
         self.log(str(self.report.memory_forecast))
+        self.log(f"results in {self.folder}")  # known now, to follow it from elsewhere
         for warning in self.report.warnings:
             self.log(f"warning: {warning}")
 

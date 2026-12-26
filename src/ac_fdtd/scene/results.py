@@ -165,6 +165,7 @@ class Results:
             "mics": mics,
             "speakers": membranes,
             "run_dir": str(self.run_dir),
+            "files": sorted(str(path) for path in self.run_dir.iterdir()),
         }
 
 
