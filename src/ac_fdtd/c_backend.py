@@ -298,8 +298,9 @@ def _scalar_structure(dtype: np.dtype) -> type[ctypes.Structure]:
             ("membrane_value", ctypes.POINTER(real)),
             ("n_cpml_regions", ctypes.c_int64),
             ("cpml_region", ctypes.POINTER(ctypes.c_int64)),
-            ("cpml_velocity_units", ctypes.c_int32),
-            ("cpml_pressure_units", ctypes.c_int32),
+            ("inner", ctypes.c_int32 * 6),
+            ("z_plain_p", ctypes.c_int32 * 2),
+            ("z_plain_v", ctypes.c_int32 * 2),
             ("inverse_dx", real),
             ("cpml_cv", real),
             ("cpml_cp", real),
@@ -320,7 +321,7 @@ _CPML_FIELD_NAMES_3D = (
     "vx", "psi_vx", "vy", "psi_vy", "vz", "psi_vz", "psi_px", "psi_py", "psi_pz",
 )  # fmt: skip
 # Columns of one row of the 3D region table; must match the CPML3_* enum of the C file.
-_CPML_COLUMNS_3D = 12
+_CPML_COLUMNS_3D = 10
 
 
 def _scalar_structure_2d(dtype: np.dtype) -> type[ctypes.Structure]:
@@ -423,6 +424,16 @@ def _solid_spans(rigid: np.ndarray) -> np.ndarray:
     first = np.where(some, touched.argmax(axis=2), 0)
     end = np.where(some, rigid.shape[2] - touched[:, :, ::-1].argmax(axis=2), 0)
     return np.ascontiguousarray(np.stack([first, end], axis=2), dtype=np.int32)
+
+
+def _plain_range(kappa: np.ndarray, b: np.ndarray, a: np.ndarray) -> tuple[int, int]:
+    """The range between the two layers of an axis, where its coefficients change nothing.
+
+    There ``kappa`` is 1 and ``a`` is 0, so the memory field stays at 0 whatever ``b`` is. The
+    layers are at the ends of the axis: what is left between them is one range.
+    """
+    plain = np.flatnonzero((kappa == 1) & (a == 0))
+    return (int(plain[0]), int(plain[-1]) + 1) if plain.size else (0, 0)
 
 
 class _MembraneHost:
@@ -1053,9 +1064,10 @@ class CScalarFDTD(_MembraneHost):
     reference folds them, so the C wall pass handles them with no code of its own.
 
     An open boundary (``absorbing_boundary``) is the reference's CFS-CPML shell, bit-identical in
-    fp64: a p-v + CPML update on the shell cells overwriting the scalar update there, with the
-    velocity and memory fields stored per lined wall in slabs of the shell only (see
-    :meth:`_setup_cpml`), so the interior is still two arrays. A shell selects the exact sweep.
+    fp64: a p-v + CPML update on the shell cells, with the velocity and memory fields stored per
+    lined wall in slabs of the shell only (see :meth:`_setup_cpml`), so the interior is still two
+    arrays. The scalar update, the exact one, stops at the shell; both are done plane by plane in
+    one sweep.
     The relaxation states (air absorption) are not compiled here.
 
     Membranes (:meth:`add_membrane`) are the reference's too, bit-identical in fp64.
@@ -1144,7 +1156,9 @@ class CScalarFDTD(_MembraneHost):
             self._merge_obstacle_admittance(obstacle_admittance)
 
         self._cpml_region = np.zeros(0, dtype=np.int64)
-        self._cpml_units = (0, 0)
+        # The cells the shell leaves to the wave update, and the plain ones along z.
+        self._inner = [(0, n) for n in grid.shape]
+        self._z_plain = ((0, 0), (0, 0))
         self._cpml_constants = (0.0, 0.0, 0.0)
         self._cpml_profiles: list[np.ndarray] = []
         self._cpml_fields: list[np.ndarray] = []
@@ -1271,6 +1285,11 @@ class CScalarFDTD(_MembraneHost):
             (thickness if low else 0, n - thickness if high else n)
             for n, (low, high) in zip(shape, lined, strict=True)
         ]
+        self._inner = inner
+        self._z_plain = (
+            _plain_range(*self._cpml_profiles[6:9]),
+            _plain_range(*self._cpml_profiles[15:18]),
+        )
         boxes = []
         for axis in range(3):
             for side, is_lined in enumerate(lined[axis]):
@@ -1283,23 +1302,17 @@ class CScalarFDTD(_MembraneHost):
                     bounds[earlier] = inner[earlier]
                 boxes.append(bounds)
 
-        # One row per box: bounds, pool offsets (cells, x, y, z faces), first units.
+        # One row per box: bounds, pool offsets (cells, x, y, z faces).
         rows = []
-        cells = x_faces = y_faces = z_faces = velocity_units = pressure_units = 0
+        cells = x_faces = y_faces = z_faces = 0
         for (i0, i1), (j0, j1), (k0, k1) in boxes:
-            rows.append(
-                (i0, i1, j0, j1, k0, k1, cells, x_faces, y_faces, z_faces)
-                + (velocity_units, pressure_units)
-            )
+            rows.append((i0, i1, j0, j1, k0, k1, cells, x_faces, y_faces, z_faces))
             ni, nj, nk = i1 - i0, j1 - j0, k1 - k0
             cells += ni * nj * nk
             x_faces += (ni + 1) * nj * nk
             y_faces += ni * (nj + 1) * nk
             z_faces += ni * nj * (nk + 1)
-            velocity_units += ni + 1
-            pressure_units += ni
         self._cpml_region = np.array(rows, dtype=np.int64).reshape(-1)
-        self._cpml_units = (velocity_units, pressure_units)
         # vx, psi_vx, vy, psi_vy, vz, psi_vz, psi_px, psi_py, psi_pz: the state that persists
         # across run calls. ``faces=()`` leaves them empty, a valid (empty) shell as there.
         self._cpml_fields = [
@@ -1490,8 +1503,9 @@ class CScalarFDTD(_MembraneHost):
             membrane_value=self._membrane_value.ctypes.data_as(real_pointer),
             n_cpml_regions=self._cpml_region.size // _CPML_COLUMNS_3D,
             cpml_region=self._cpml_region.ctypes.data_as(index_pointer),
-            cpml_velocity_units=self._cpml_units[0],
-            cpml_pressure_units=self._cpml_units[1],
+            inner=tuple(bound for bounds in self._inner for bound in bounds),
+            z_plain_p=self._z_plain[0],
+            z_plain_v=self._z_plain[1],
             inverse_dx=self._cpml_constants[0],
             cpml_cv=self._cpml_constants[1],
             cpml_cp=self._cpml_constants[2],

@@ -342,15 +342,16 @@ typedef struct {
      * ni*(nj+1)*nk, vz and psi_vz on ni*nj*(nk+1), at the offsets in cpml_region. A face on the
      * border of two boxes (an edge or a corner of the shell) is stored twice; both copies see
      * the same p^n and the same profiles from the same zero start, so they stay equal to the
-     * last bit, and no box reads another's storage, which lets the boxes run with no
-     * synchronisation beyond the barrier between the face sweep and the cell sweep. The domain's
-     * own wall planes (face 0 and face n) are never updated and stay at zero, as there. Units are
-     * the dispatch extents: one velocity unit per x-face plane of a box, one pressure unit per
-     * cell plane. */
+     * last bit, and no box reads another's storage: a cell only waits for the faces of
+     * its own box (open_sweep). The domain's own wall planes (face 0 and face n) are never updated
+     * and stay at zero, as there. */
     int64_t n_cpml_regions;
     const int64_t *cpml_region; /* CPML3_COLUMNS entries per region, see the enum below */
-    int32_t cpml_velocity_units;
-    int32_t cpml_pressure_units;
+    /* The cells inside the shell, all of them without one: [inner[0], inner[1]) x [inner[2],
+     * inner[3]) x [inner[4], inner[5]). The wave update stops there, since the shell overwrites it. */
+    int32_t inner[6];
+    /* The cells (_p) and faces (_v) along z whose layer coefficients are kappa = 1 and a = 0. */
+    int32_t z_plain_p[2], z_plain_v[2];
     REAL inverse_dx; /* 1/dx: the CPML gradients carry it explicitly */
     REAL cpml_cv;    /* dt / rho */
     REAL cpml_cp;    /* rho c^2 dt */
@@ -368,7 +369,7 @@ typedef struct {
 } acfdtd_scalar;
 
 /* Columns of one row of cpml_region: the box [i0, i1) x [j0, j1) x [k0, k1), its offsets into the
- * cell, x-face, y-face and z-face pools, and the first velocity and pressure unit it owns. */
+ * cell, x-face, y-face and z-face pools. */
 enum {
     CPML3_I0,
     CPML3_I1,
@@ -380,8 +381,6 @@ enum {
     CPML3_XFACES,
     CPML3_YFACES,
     CPML3_ZFACES,
-    CPML3_VUNIT,
-    CPML3_PUNIT,
     CPML3_COLUMNS
 };
 
@@ -591,7 +590,7 @@ static int64_t first_wall_from(const acfdtd_scalar *s, int64_t cell) {
 /* Whether the solids can be zeroed plane by plane in the sweep: nothing but a source then writes to
  * them later in the step. */
 static int zeroes_in_sweep(const acfdtd_scalar *s) {
-    return s->has_rigid && !s->n_cpml_regions && !s->n_membranes;
+    return s->has_rigid && !s->n_membranes;
 }
 
 /* One cell of the same update, for the two ends of a row. */
@@ -602,42 +601,51 @@ static void exact_cell(const acfdtd_scalar *s, int32_t i, int32_t j, int32_t k) 
     s->previous[index] = (2 * cur[0] - s->previous[index]) + s->lambda_squared * lap;
 }
 
-/* Every cell of a plane gets the rigid update, as in the reference's first pass; the wall pass then
- * overwrites the wall cells, from p^{n-1} saved just before. The reference does each pass on the
- * whole room, but a plane reads only p^n from its neighbours: one plane after the other gives the
- * same bits, with one meeting of the threads per step and the data still in cache.
+/* The wave update of plane i, up to the shell if there is one. Every cell gets the rigid update, as in
+ * the reference's first pass; the wall pass then overwrites the wall cells, from p^{n-1} saved just
+ * before. The reference does each pass on the whole room, but a plane reads only p^n from its
+ * neighbours: one plane after the other gives the same bits, with one meeting of the threads per
+ * step and the data still in cache.
  *
  * A row is cut where the solids touch it: masks in that span only, the plain loop in the air
  * around it. */
-static void scalar_sweep_exact(const acfdtd_scalar *s, int32_t i_start, int32_t i_end) {
+static void wave_plane_exact(const acfdtd_scalar *s, int32_t i) {
     const int32_t ny = s->ny, nz = s->nz;
+    const int32_t k_start = s->inner[4], k_end = s->inner[5];
     const int64_t stride_x = (int64_t)ny * nz;
-    int64_t wall = s->n_wall ? first_wall_from(s, i_start * stride_x) : 0;
-    for (int32_t i = i_start; i < i_end; i++) {
-        const int64_t first_wall = wall;
-        for (; wall < s->n_wall && s->wall_index[wall] < (i + 1) * stride_x; wall++)
-            s->wall_scratch[wall] = s->previous[s->wall_index[wall]];
+    const int64_t first_wall = first_wall_from(s, i * stride_x);
+    int64_t wall = first_wall;
+    for (; wall < s->n_wall && s->wall_index[wall] < (i + 1) * stride_x; wall++)
+        s->wall_scratch[wall] = s->previous[s->wall_index[wall]];
 
-        for (int32_t j = 0; j < ny; j++) {
-            int32_t low = 0, high = 0;
-            if (s->has_rigid) {
-                const int32_t *span = s->solid_span + 2 * ((int64_t)i * ny + j);
-                low = span[0];
-                high = span[1];
-            }
-            if (i == 0 || i == s->nx - 1 || j == 0 || j == ny - 1 || nz < 3) {
-                exact_cells(s, i, j, 0, nz, low < high);
-                continue;
-            }
-            if (low == high) low = high = 1; /* all of it is after the span */
-            if (low > 0) exact_cell(s, i, j, 0);
-            exact_air(s, i, j, 1, low);
-            exact_cells(s, i, j, low, high, 1);
-            exact_air(s, i, j, high, nz - 1);
-            if (high < nz) exact_cell(s, i, j, nz - 1);
+    for (int32_t j = s->inner[2]; j < s->inner[3]; j++) {
+        int32_t low = 0, high = 0;
+        if (s->has_rigid) {
+            const int32_t *span = s->solid_span + 2 * ((int64_t)i * ny + j);
+            low = (span[0] > k_start) ? span[0] : k_start;
+            high = (span[1] < k_end) ? span[1] : k_end;
         }
+        if (i == 0 || i == s->nx - 1 || j == 0 || j == ny - 1 || nz < 3) {
+            exact_cells(s, i, j, k_start, k_end, low < high);
+            continue;
+        }
+        const int32_t first_air = (k_start > 0) ? k_start : 1;
+        const int32_t end_air = (k_end < nz) ? k_end : nz - 1;
+        if (low >= high) low = high = first_air; /* all of it is after the span */
+        if (k_start == 0 && low > 0) exact_cell(s, i, j, 0);
+        exact_air(s, i, j, first_air, low);
+        exact_cells(s, i, j, low, high, 1);
+        exact_air(s, i, j, high, end_air);
+        if (k_end == nz && high < nz) exact_cell(s, i, j, nz - 1);
+    }
 
-        finish_scalar_walls(s, first_wall, wall);
+    finish_scalar_walls(s, first_wall, wall);
+}
+
+/* The whole step of a room without a shell. */
+static void scalar_sweep_exact(const acfdtd_scalar *s, int32_t i_start, int32_t i_end) {
+    for (int32_t i = i_start; i < i_end; i++) {
+        wave_plane_exact(s, i);
         if (zeroes_in_sweep(s)) zero_rigid_pressure(s, i, i + 1);
     }
 }
@@ -650,144 +658,236 @@ static void move_scalar_membranes(const acfdtd_scalar *s) {
             s->previous[s->membrane_index[c]] += s->membrane_value[m] / s->membrane_divisor[c];
 }
 
-/* The box a dispatch unit belongs to: there are at most six, so a scan is as fast as any lookup.
- * `column` is CPML3_VUNIT or CPML3_PUNIT; `rows_extra` is 1 for face planes (one more than cell
- * planes), 0 for cell planes. */
-static const int64_t *cpml_region_of_3d(const acfdtd_scalar *s, int32_t unit, int column,
-                                        int rows_extra) {
-    for (int64_t k = 0; k < s->n_cpml_regions; k++) {
-        const int64_t *region = s->cpml_region + k * CPML3_COLUMNS;
-        const int64_t rows = region[CPML3_I1] - region[CPML3_I0] + rows_extra;
-        if (unit >= region[column] && unit < region[column] + rows) return region;
-    }
-    return NULL;
-}
-
-/* The CPML velocity step of ac_fdtd.scalar.ScalarFDTD._apply_cpml, one x-face plane per unit: the
- * x faces of plane i0 + r and, while r is a cell plane, the y and z faces of that cell plane. Per
- * face, in the reference's operation order:
+/* n faces of the CPML velocity step of ac_fdtd.scalar.ScalarFDTD._apply_cpml, with the same
+ * coefficients. Per face, in the reference's operation order:
  *     g = (p_upper - p_lower) * (1/dx)
  *     g = g * open, 0 on a face touching a solid, whose psi and v then stay at 0
  *     psi = b psi + a g
  *     v = v - cv (g / kappa + psi)
- * reading only p^n (`current`), so every face is independent of every other. */
-static void cpml_velocity_3d(const acfdtd_scalar *s, int32_t start, int32_t end) {
-    const int32_t nx = s->nx, ny = s->ny, nz = s->nz;
-    const int64_t stride_x = (int64_t)ny * nz;
-    const REAL inverse_dx = s->inverse_dx, cv = s->cpml_cv;
-    const REAL *cur = s->current;
-    for (int32_t unit = start; unit < end; unit++) {
-        const int64_t *region = cpml_region_of_3d(s, unit, CPML3_VUNIT, 1);
-        const int64_t i0 = region[CPML3_I0], i1 = region[CPML3_I1];
-        const int64_t j0 = region[CPML3_J0], nj = region[CPML3_J1] - j0;
-        const int64_t k0 = region[CPML3_K0], nk = region[CPML3_K1] - k0;
-        const int64_t r = unit - region[CPML3_VUNIT];
-
-        const int64_t fi = i0 + r; /* x face between cells fi - 1 and fi */
-        if (fi > 0 && fi < nx) {
-            REAL *v = s->vx + region[CPML3_XFACES] + r * nj * nk;
-            REAL *psi = s->psi_vx + region[CPML3_XFACES] + r * nj * nk;
-            const REAL b = s->bx_v[fi], a = s->ax_v[fi], kappa = s->kx_v[fi];
-            for (int64_t cj = 0; cj < nj; cj++) {
-                for (int64_t ck = 0; ck < nk; ck++) {
-                    const int64_t f = cj * nk + ck;
-                    const int64_t here = fi * stride_x + (j0 + cj) * nz + k0 + ck;
-                    REAL g = (cur[here] - cur[here - stride_x]) * inverse_dx;
-                    if (s->has_rigid) g *= (REAL)s->x_open[here - stride_x];
-                    psi[f] = b * psi[f] + a * g;
-                    v[f] = v[f] - cv * (g / kappa + psi[f]);
-                }
-            }
-        }
-
-        if (r < i1 - i0) {
-            const int64_t i = i0 + r;
-            REAL *v = s->vy + region[CPML3_YFACES] + r * (nj + 1) * nk;
-            REAL *psi = s->psi_vy + region[CPML3_YFACES] + r * (nj + 1) * nk;
-            for (int64_t cj = 0; cj <= nj; cj++) {
-                const int64_t fj = j0 + cj; /* y face between cells fj - 1 and fj */
-                if (fj <= 0 || fj >= ny) continue;
-                const REAL b = s->by_v[fj], a = s->ay_v[fj], kappa = s->ky_v[fj];
-                for (int64_t ck = 0; ck < nk; ck++) {
-                    const int64_t f = cj * nk + ck;
-                    const int64_t here = i * stride_x + fj * nz + k0 + ck;
-                    REAL g = (cur[here] - cur[here - nz]) * inverse_dx;
-                    if (s->has_rigid) g *= (REAL)s->y_open[i * (ny - 1) * nz + (fj - 1) * nz + k0 + ck];
-                    psi[f] = b * psi[f] + a * g;
-                    v[f] = v[f] - cv * (g / kappa + psi[f]);
-                }
-            }
-
-            v = s->vz + region[CPML3_ZFACES] + r * nj * (nk + 1);
-            psi = s->psi_vz + region[CPML3_ZFACES] + r * nj * (nk + 1);
-            for (int64_t cj = 0; cj < nj; cj++) {
-                for (int64_t ck = 0; ck <= nk; ck++) {
-                    const int64_t fk = k0 + ck; /* z face between cells fk - 1 and fk */
-                    if (fk <= 0 || fk >= nz) continue;
-                    const int64_t f = cj * (nk + 1) + ck;
-                    const int64_t here = i * stride_x + (j0 + cj) * nz + fk;
-                    REAL g = (cur[here] - cur[here - 1]) * inverse_dx;
-                    if (s->has_rigid) g *= (REAL)s->z_open[(i * ny + j0 + cj) * (nz - 1) + fk - 1];
-                    psi[f] = s->bz_v[fk] * psi[f] + s->az_v[fk] * g;
-                    v[f] = v[f] - cv * (g / s->kz_v[fk] + psi[f]);
-                }
-            }
+ * reading only p^n (`current`), so every face is independent of every other.
+ *
+ * Out of the layer of its own axis, kappa is 1 and a is 0: psi never leaves +0 and is not touched,
+ * which saves most of the memory traffic (a slab is damped along one axis, two or three on its
+ * edges). The + 0 stands for it and is not idle: it turns a g of -0 into +0, as there. */
+static inline void layer_faces(REAL *restrict v, REAL *restrict psi, const REAL *restrict upper,
+                               const REAL *restrict lower, const uint8_t *restrict open, int64_t n,
+                               REAL inverse_dx, REAL cv, REAL kappa, REAL b, REAL a) {
+    if (kappa == 1 && a == 0) {
+        if (open)
+            for (int64_t k = 0; k < n; k++)
+                v[k] = v[k] - cv * ((upper[k] - lower[k]) * inverse_dx * (REAL)open[k] + 0);
+        else
+            for (int64_t k = 0; k < n; k++)
+                v[k] = v[k] - cv * ((upper[k] - lower[k]) * inverse_dx + 0);
+    } else {
+        for (int64_t k = 0; k < n; k++) {
+            REAL g = (upper[k] - lower[k]) * inverse_dx;
+            if (open) g *= (REAL)open[k];
+            psi[k] = b * psi[k] + a * g;
+            v[k] = v[k] - cv * (g / kappa + psi[k]);
         }
     }
 }
 
-/* The CPML pressure step, one cell plane per unit, overwriting p^{n+1} (`previous`) on the shell:
- *     d_x = (vx_upper - vx_lower) * (1/dx),   psi_px = b psi_px + a d_x     (same on y, z)
+/* The same along z, where the coefficients change from face to face: arrays from the first face. */
+static inline void layer_faces_z(REAL *restrict v, REAL *restrict psi, const REAL *restrict upper,
+                                 const REAL *restrict lower, const uint8_t *restrict open,
+                                 int64_t n, REAL inverse_dx, REAL cv, const REAL *restrict kappa,
+                                 const REAL *restrict b, const REAL *restrict a) {
+    for (int64_t k = 0; k < n; k++) {
+        REAL g = (upper[k] - lower[k]) * inverse_dx;
+        if (open) g *= (REAL)open[k];
+        psi[k] = b[k] * psi[k] + a[k] * g;
+        v[k] = v[k] - cv * (g / kappa[k] + psi[k]);
+    }
+}
+
+static inline int64_t clamped(int64_t value, int64_t low, int64_t high) {
+    return (value < low) ? low : (value > high) ? high : value;
+}
+
+/* The faces of row cj of plane r of a box: the x faces below the row's cells, then their y faces and
+ * their z faces. The last plane has x faces only, the last row y faces only. The masks are read only
+ * if the solids touch the row of cells above the faces (solid_span): they are all 1 otherwise. */
+static void layer_velocity_row(const acfdtd_scalar *s, const int64_t *region, int64_t r,
+                               int64_t cj) {
+    const int64_t nx = s->nx, ny = s->ny, nz = s->nz, stride_x = ny * nz;
+    const int64_t i = region[CPML3_I0] + r, j = region[CPML3_J0] + cj, k0 = region[CPML3_K0];
+    const int64_t ni = region[CPML3_I1] - region[CPML3_I0];
+    const int64_t nj = region[CPML3_J1] - region[CPML3_J0], nk = region[CPML3_K1] - k0;
+    const REAL inverse_dx = s->inverse_dx, cv = s->cpml_cv;
+    const REAL *here = s->current + i * stride_x + j * nz + k0;
+
+    int masked = 0;
+    if (s->has_rigid && i < nx && j < ny) {
+        const int32_t *span = s->solid_span + 2 * (i * ny + j);
+        masked = span[0] < span[1];
+    }
+
+    if (cj < nj && i > 0 && i < nx) { /* between cells i - 1 and i */
+        const int64_t f = region[CPML3_XFACES] + (r * nj + cj) * nk;
+        layer_faces(s->vx + f, s->psi_vx + f, here, here - stride_x,
+                    masked ? s->x_open + (i - 1) * stride_x + j * nz + k0 : NULL, nk, inverse_dx, cv,
+                    s->kx_v[i], s->bx_v[i], s->ax_v[i]);
+    }
+    if (r < ni && j > 0 && j < ny) { /* between cells j - 1 and j */
+        const int64_t f = region[CPML3_YFACES] + (r * (nj + 1) + cj) * nk;
+        layer_faces(s->vy + f, s->psi_vy + f, here, here - nz,
+                    masked ? s->y_open + (i * (ny - 1) + j - 1) * nz + k0 : NULL, nk, inverse_dx, cv,
+                    s->ky_v[j], s->by_v[j], s->ay_v[j]);
+    }
+    if (r < ni && cj < nj) { /* between cells k - 1 and k: damped, plain, damped */
+        const int64_t start = (k0 > 0) ? k0 : 1;
+        const int64_t end = (k0 + nk < nz) ? k0 + nk + 1 : nz;
+        const int64_t plain = clamped(s->z_plain_v[0], start, end);
+        const int64_t damped = clamped(s->z_plain_v[1], plain, end);
+        const REAL *cur = s->current + i * stride_x + j * nz;
+        /* Shifted so that face k is at index k. */
+        const int64_t f = region[CPML3_ZFACES] + (r * nj + cj) * (nk + 1) - k0;
+        const uint8_t *open = masked ? s->z_open + (i * ny + j) * (nz - 1) : NULL;
+        const int64_t cuts[4] = {start, plain, damped, end};
+        for (int part = 0; part < 3; part++) {
+            const int64_t k = cuts[part], n = cuts[part + 1] - k;
+            if (n <= 0) continue;
+            const uint8_t *open_k = open ? open + k - 1 : NULL;
+            if (part == 1)
+                layer_faces(s->vz + f + k, s->psi_vz + f + k, cur + k, cur + k - 1, open_k, n,
+                            inverse_dx, cv, 1, 1, 0);
+            else
+                layer_faces_z(s->vz + f + k, s->psi_vz + f + k, cur + k, cur + k - 1, open_k, n,
+                              inverse_dx, cv, s->kz_v + k, s->bz_v + k, s->az_v + k);
+        }
+    }
+}
+
+/* One axis of the CPML pressure step on n cells, added to `sum`:
+ *     d = (v_upper - v_lower) * (1/dx),   psi = b psi + a d,   sum += d / kappa + psi
+ * with the same short cut as layer_faces where the axis is not damped. */
+static inline void layer_divergence(REAL *restrict sum, REAL *restrict psi,
+                                    const REAL *restrict upper, const REAL *restrict lower,
+                                    int64_t n, REAL inverse_dx, REAL kappa, REAL b, REAL a) {
+    if (kappa == 1 && a == 0) {
+        for (int64_t k = 0; k < n; k++) sum[k] += (upper[k] - lower[k]) * inverse_dx + 0;
+    } else {
+        for (int64_t k = 0; k < n; k++) {
+            const REAL divergence = (upper[k] - lower[k]) * inverse_dx;
+            psi[k] = b * psi[k] + a * divergence;
+            sum[k] += divergence / kappa + psi[k];
+        }
+    }
+}
+
+static inline void layer_divergence_z(REAL *restrict sum, REAL *restrict psi,
+                                      const REAL *restrict upper, const REAL *restrict lower,
+                                      int64_t n, REAL inverse_dx, const REAL *restrict kappa,
+                                      const REAL *restrict b, const REAL *restrict a) {
+    for (int64_t k = 0; k < n; k++) {
+        const REAL divergence = (upper[k] - lower[k]) * inverse_dx;
+        psi[k] = b[k] * psi[k] + a[k] * divergence;
+        sum[k] += divergence / kappa[k] + psi[k];
+    }
+}
+
+/* The CPML pressure step on a row of cells, writing p^{n+1} (`previous`) on the shell:
  *     p^{n+1} = p^n - cp (((d_x / kappa_x + psi_px) + (d_y / kappa_y + psi_py))
  *                          + (d_z / kappa_z + psi_pz))
  * The sum is grouped as the reference accumulates it: a zeroed array with each axis' whole term
  * added in turn, so it starts from 0 here too (0 + t is t except for the sign of a zero). Reads
  * only this box's faces, written by the previous sweep. */
-static void cpml_pressure_3d(const acfdtd_scalar *s, int32_t start, int32_t end) {
-    const int32_t ny = s->ny, nz = s->nz;
-    const int64_t stride_x = (int64_t)ny * nz;
+static void layer_pressure_row(const acfdtd_scalar *s, const int64_t *region, int64_t r,
+                               int64_t cj) {
+    const int64_t ny = s->ny, nz = s->nz;
+    const int64_t i = region[CPML3_I0] + r, j = region[CPML3_J0] + cj;
+    const int64_t nj = region[CPML3_J1] - region[CPML3_J0];
+    const int64_t k0 = region[CPML3_K0], k1 = region[CPML3_K1], nk = k1 - k0;
     const REAL inverse_dx = s->inverse_dx, cp = s->cpml_cp;
-    const REAL *cur = s->current;
-    REAL *out = s->previous;
-    for (int32_t unit = start; unit < end; unit++) {
-        const int64_t *region = cpml_region_of_3d(s, unit, CPML3_PUNIT, 0);
-        const int64_t j0 = region[CPML3_J0], nj = region[CPML3_J1] - j0;
-        const int64_t k0 = region[CPML3_K0], nk = region[CPML3_K1] - k0;
-        const int64_t r = unit - region[CPML3_PUNIT];
-        const int64_t i = region[CPML3_I0] + r;
 
-        const REAL *vx_lower = s->vx + region[CPML3_XFACES] + r * nj * nk;
-        const REAL *vx_upper = vx_lower + nj * nk;
-        const REAL *vy = s->vy + region[CPML3_YFACES] + r * (nj + 1) * nk;
-        const REAL *vz = s->vz + region[CPML3_ZFACES] + r * nj * (nk + 1);
-        const int64_t cells = region[CPML3_CELLS] + r * nj * nk;
-        REAL *psi_x = s->psi_px + cells;
-        REAL *psi_y = s->psi_py + cells;
-        REAL *psi_z = s->psi_pz + cells;
-        const REAL bx = s->bx_p[i], ax = s->ax_p[i], kx = s->kx_p[i];
-        for (int64_t cj = 0; cj < nj; cj++) {
-            const int64_t j = j0 + cj;
-            const REAL by = s->by_p[j], ay = s->ay_p[j], ky = s->ky_p[j];
-            for (int64_t ck = 0; ck < nk; ck++) {
-                const int64_t k = k0 + ck;
-                const int64_t c = cj * nk + ck;
-                const int64_t fy = cj * nk + ck; /* lower y face; the upper one is nk further */
-                const int64_t fz = cj * (nk + 1) + ck;
-                const REAL divergence_x = (vx_upper[c] - vx_lower[c]) * inverse_dx;
-                psi_x[c] = bx * psi_x[c] + ax * divergence_x;
-                const REAL divergence_y = (vy[fy + nk] - vy[fy]) * inverse_dx;
-                psi_y[c] = by * psi_y[c] + ay * divergence_y;
-                const REAL divergence_z = (vz[fz + 1] - vz[fz]) * inverse_dx;
-                psi_z[c] = s->bz_p[k] * psi_z[c] + s->az_p[k] * divergence_z;
-                REAL sum = 0;
-                sum += divergence_x / kx + psi_x[c];
-                sum += divergence_y / ky + psi_y[c];
-                sum += divergence_z / s->kz_p[k] + psi_z[c];
-                const int64_t cell = i * stride_x + j * nz + k;
-                out[cell] = cur[cell] - cp * sum;
-            }
-        }
+    /* All shifted so that cell k, and the face below it, are at index k. */
+    const int64_t cells = region[CPML3_CELLS] + (r * nj + cj) * nk - k0;
+    const REAL *vx = s->vx + region[CPML3_XFACES] + (r * nj + cj) * nk - k0;
+    const REAL *vy = s->vy + region[CPML3_YFACES] + (r * (nj + 1) + cj) * nk - k0;
+    const REAL *vz = s->vz + region[CPML3_ZFACES] + (r * nj + cj) * (nk + 1) - k0;
+    REAL *psi_z = s->psi_pz + cells;
+    const REAL *restrict cur = s->current + (i * ny + j) * nz;
+    REAL *restrict out = s->previous + (i * ny + j) * nz;
+    REAL sum[EXACT_BLOCK];
+
+    for (int64_t from = k0; from < k1; from += EXACT_BLOCK) {
+        const int64_t to = (k1 - from < EXACT_BLOCK) ? k1 : from + EXACT_BLOCK, n = to - from;
+        for (int64_t k = 0; k < n; k++) sum[k] = 0;
+        layer_divergence(sum, s->psi_px + cells + from, vx + nj * nk + from, vx + from, n,
+                         inverse_dx, s->kx_p[i], s->bx_p[i], s->ax_p[i]);
+        layer_divergence(sum, s->psi_py + cells + from, vy + nk + from, vy + from, n, inverse_dx,
+                         s->ky_p[j], s->by_p[j], s->ay_p[j]);
+        const int64_t plain = clamped(s->z_plain_p[0], from, to);
+        const int64_t damped = clamped(s->z_plain_p[1], plain, to);
+        layer_divergence_z(sum, psi_z + from, vz + from + 1, vz + from, plain - from, inverse_dx,
+                           s->kz_p + from, s->bz_p + from, s->az_p + from);
+        layer_divergence(sum + (plain - from), psi_z + plain, vz + plain + 1, vz + plain,
+                         damped - plain, inverse_dx, 1, 1, 0);
+        layer_divergence_z(sum + (damped - from), psi_z + damped, vz + damped + 1, vz + damped,
+                           to - damped, inverse_dx, s->kz_p + damped, s->bz_p + damped,
+                           s->az_p + damped);
+        for (int64_t k = 0; k < n; k++) out[from + k] = cur[from + k] - cp * sum[k];
     }
+}
+
+/* The faces of the shell at the bottom of cell plane i (x) and inside it (y, z). */
+static void layer_velocity_plane(const acfdtd_scalar *s, int32_t i) {
+    for (int64_t b = 0; b < s->n_cpml_regions; b++) {
+        const int64_t *region = s->cpml_region + b * CPML3_COLUMNS;
+        /* Up to i1 included: the x faces on the far side of the box. */
+        if (i < region[CPML3_I0] || i > region[CPML3_I1]) continue;
+        for (int64_t cj = 0; cj <= region[CPML3_J1] - region[CPML3_J0]; cj++)
+            layer_velocity_row(s, region, i - region[CPML3_I0], cj);
+    }
+}
+
+/* The last pass on plane i of an open room: the cells of its shell, then its solids. */
+static void finish_open_plane(const acfdtd_scalar *s, int32_t i) {
+    for (int64_t b = 0; b < s->n_cpml_regions; b++) {
+        const int64_t *region = s->cpml_region + b * CPML3_COLUMNS;
+        if (i < region[CPML3_I0] || i >= region[CPML3_I1]) continue;
+        for (int64_t cj = 0; cj < region[CPML3_J1] - region[CPML3_J0]; cj++)
+            layer_pressure_row(s, region, i - region[CPML3_I0], cj);
+    }
+    if (zeroes_in_sweep(s)) zero_rigid_pressure(s, i, i + 1);
+}
+
+/* The time a cell of the shell takes, in cells of the wave update (measured roughly:
+ * the speed is the same from 2 to 6). */
+#define LAYER_CELL_COST 3
+
+/* The first plane of part `part` of `parts` in an open room, for parts of equal cost. In parts of
+ * equal height, the first and last threads would get the planes that are all shell, and the others
+ * would wait for them. */
+static int32_t open_part_start(const acfdtd_scalar *s, int32_t part, int32_t parts) {
+    const int64_t plane = (int64_t)s->ny * s->nz;
+    const int64_t inside = (int64_t)(s->inner[3] - s->inner[2]) * (s->inner[5] - s->inner[4]);
+    const int64_t shell_cost = LAYER_CELL_COST * plane;
+    const int64_t inner_cost = inside + LAYER_CELL_COST * (plane - inside);
+    const int64_t n_inner = s->inner[1] - s->inner[0];
+    const int64_t total = n_inner * inner_cost + (s->nx - n_inner) * shell_cost;
+    int64_t before = 0;
+    int32_t i = 0;
+    for (; i < s->nx; i++) {
+        const int64_t cost = (i >= s->inner[0] && i < s->inner[1]) ? inner_cost : shell_cost;
+        if ((before + cost / 2) * parts >= total * part) break; /* the nearest border */
+        before += cost;
+    }
+    return i;
+}
+
+/* The step of an open room, planes [start, end): all that is done on a plane follows closely, while
+ * its pressure is in cache. The cells of a plane wait for the x faces above them, so they are
+ * finished one plane behind; the last plane of a part waits for the next part (open_borders). */
+static void open_planes(const acfdtd_scalar *s, int32_t start, int32_t end) {
+    for (int32_t i = start; i < end; i++) {
+        if (i >= s->inner[0] && i < s->inner[1]) wave_plane_exact(s, i);
+        layer_velocity_plane(s, i);
+        if (i > start) finish_open_plane(s, i - 1);
+    }
+    if (end == s->nx && end > start) finish_open_plane(s, end - 1); /* a wall: no face above */
 }
 
 /* ------------------------------------------------------------------- the thread pool --- */
@@ -837,12 +937,21 @@ static void zero_rigid_sweep(const void *state, int32_t start, int32_t end) {
     zero_rigid_pressure((const acfdtd_scalar *)state, start, end);
 }
 
-static void cpml_velocity_sweep(const void *state, int32_t start, int32_t end) {
-    cpml_velocity_3d((const acfdtd_scalar *)state, start, end);
+/* Dispatched with one unit per thread: the parts of an open room are not of equal height. */
+static void open_sweep(const void *state, int32_t start, int32_t end) {
+    const acfdtd_scalar *s = (const acfdtd_scalar *)state;
+    for (int32_t part = start; part < end; part++)
+        open_planes(s, open_part_start(s, part, n_threads), open_part_start(s, part + 1, n_threads));
 }
 
-static void cpml_pressure_sweep(const void *state, int32_t start, int32_t end) {
-    cpml_pressure_3d((const acfdtd_scalar *)state, start, end);
+/* The last plane of each part, once every part has its faces. */
+static void open_borders_sweep(const void *state, int32_t start, int32_t end) {
+    const acfdtd_scalar *s = (const acfdtd_scalar *)state;
+    for (int32_t part = start; part < end; part++) {
+        const int32_t first = open_part_start(s, part, n_threads);
+        const int32_t last = open_part_start(s, part + 1, n_threads);
+        if (last > first && last < s->nx) finish_open_plane(s, last - 1);
+    }
 }
 
 /* An equal share of the slowest axis each, so every thread owns one contiguous block of
@@ -1041,22 +1150,19 @@ void acfdtd_scalar_run(acfdtd_scalar *s, int64_t first, int64_t last) {
                 (lower >= 0) ? s->current[s->velocity_cell[r]] - s->current[lower] : (REAL)0;
         }
 
-        /* A shell needs the exact sweep too: its interior neighbours are compared to the bit. */
-        if (s->n_wall || s->has_rigid || s->n_cpml_regions) {
+        /* The faces of the shell are written before the cells that read them, and its cells are the
+         * shell's alone (the wave update stops at `inner`, no wall or membrane is in there): the
+         * reference's order gives the same bits. */
+        if (s->n_cpml_regions) {
+            dispatch(s, open_sweep, n_threads);
+            if (n_threads > 1) dispatch(s, open_borders_sweep, n_threads);
+        } else if (s->n_wall || s->has_rigid) {
             dispatch(s, exact_wave_sweep, s->nx);
         } else {
             dispatch(s, wave_sweep, s->nx);
         }
 
         move_scalar_membranes(s);
-
-        /* The CPML shell overwrites the scalar update on its cells, after the walls (whose shell
-         * entries were dropped, so they never reach a shell cell) and before the sources: the
-         * reference's order. Faces first, then cells, a barrier between. */
-        if (s->n_cpml_regions) {
-            dispatch(s, cpml_velocity_sweep, s->cpml_velocity_units);
-            dispatch(s, cpml_pressure_sweep, s->cpml_pressure_units);
-        }
 
         /* Soft sources after the wall solve, so a source on a wall cell is not divided by 1 + a.
          * The difference is formed in REAL first, as the reference forms it in its dtype, and a

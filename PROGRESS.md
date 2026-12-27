@@ -916,8 +916,36 @@ on an M2 Ultra **that was busy with other work**: the ratios count, not the valu
 | Open on six sides, solids | 0.69 | 1.16 | 0.57 | 0.75 |
 | Air absorption, solids (pressure-velocity) | 1.18 | 1.36 | 0.91 | 0.99 |
 
-With an open boundary the time now goes to the two loops of the absorbing layer, not touched here.
+With an open boundary the time then went to the two loops of the absorbing layer: next section.
+
+### Open boundaries in the pressure-only C kernel, 2 to 4 times faster
+
+Four things, again none of them the arithmetic:
+
+- each thread got as many planes of the layer, but those of the x walls span the whole cross-section:
+  one thread had a third of the work. Now the parts are of equal cost;
+- the wave update also ran on the cells of the layer, which then overwrote them. Now it stops there;
+- a wall's layer damps along one axis, two or three on its edges. Along the others the memory field
+  stays at 0: it is no longer read and written;
+- the layer was two sweeps of its own over cells no longer in cache, nearly the whole grid for the z
+  walls. Now a plane gets its wave update, its layer and its solids in one go. This was the largest gain.
+
+The same bits as before, checked on 300 random open rooms in both precisions (every array of the state)
+and against the NumPy reference (`tests/test_c_backend_open_sweep.py`). Billions of cells per second, open
+on six sides, best of 9, old and new in turn, on an M2 Ultra **that was busy with other work**: the ratios
+count, not the values.
+
+| Grid, layer | Scene | fp32 before | after | fp64 before | after |
+| --- | --- | --- | --- | --- | --- |
+| 0.5 M cells, 12 | empty | 0.77 | 1.54 | 0.40 | 1.07 |
+| 3.8 M cells, 12 | empty | 1.89 | 4.60 | 0.96 | 2.64 |
+| 3.8 M cells, 12 | solids | 1.57 | 4.78 | 0.95 | 2.62 |
+| 3.8 M cells, 24 | solids | 0.81 | 3.03 | 0.53 | 1.70 |
+| 14.4 M cells, 12 | solids | 1.91 | 6.52 | 1.44 | 3.77 |
+| 14.4 M cells, 24 | solids | 1.16 | 4.29 | 0.85 | 2.17 |
+
+The 2D kernel still shares its layer by rows, unequal in the same way.
 
 ### Next
 
-Membranes in the front end. The loops of the absorbing layer.
+Membranes in the front end.

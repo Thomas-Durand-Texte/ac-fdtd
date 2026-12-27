@@ -71,9 +71,9 @@ _SPEED = {
     (Scheme.PRESSURE_VELOCITY, Backend.NUMPY): 0.11,
     (Scheme.PRESSURE_VELOCITY, Backend.C): 0.74,
 }
-#: An open layer makes a run that many times slower. NumPy works on the whole grid; C has two
-#: loops of its own for the cells of the layer, and a small grid has many of these.
-_LAYER_SLOWDOWN = {Backend.NUMPY: 5.0, Backend.C: 4.0}
+#: An open layer makes a run that many times slower. NumPy works on the whole grid; C only
+#: on the cells of the layer, but a small grid has many of these.
+_LAYER_SLOWDOWN = {Backend.NUMPY: 5.0, Backend.C: 1.5}
 #: A driver in Python and its coupling, for each membrane and step.
 _MEMBRANE_SECONDS = 50e-6
 
