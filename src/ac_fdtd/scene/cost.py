@@ -67,12 +67,13 @@ _SIGNAL_BYTES = 32
 #: (Apple M2 Ultra). A small grid is slower, a large one or one without solids faster.
 _SPEED = {
     (Scheme.PRESSURE_ONLY, Backend.NUMPY): 0.12,
-    (Scheme.PRESSURE_ONLY, Backend.C): 0.9,
+    (Scheme.PRESSURE_ONLY, Backend.C): 3.0,
     (Scheme.PRESSURE_VELOCITY, Backend.NUMPY): 0.11,
     (Scheme.PRESSURE_VELOCITY, Backend.C): 0.74,
 }
-#: The open layer of the NumPy scheme works on the whole grid: that many times slower.
-_NUMPY_LAYER_SLOWDOWN = 5.0
+#: An open layer makes a run that many times slower. NumPy works on the whole grid; C has two
+#: loops of its own for the cells of the layer, and a small grid has many of these.
+_LAYER_SLOWDOWN = {Backend.NUMPY: 5.0, Backend.C: 4.0}
 #: A driver in Python and its coupling, for each membrane and step.
 _MEMBRANE_SECONDS = 50e-6
 
@@ -210,6 +211,6 @@ def arrays_bytes(scene: Scene, plan: Plan) -> int:
 def run_time(scene: Scene, plan: Plan) -> float:
     """Seconds, to a factor of a few."""
     speed = 1e9 * _SPEED[scene.scheme, plan.backend]
-    if plan.backend is Backend.NUMPY and scene.domain.boundary is Boundary.OPEN:
-        speed /= _NUMPY_LAYER_SLOWDOWN
+    if scene.domain.boundary is Boundary.OPEN:
+        speed /= _LAYER_SLOWDOWN[plan.backend]
     return plan.steps * (plan.grid.n_cells / speed + _MEMBRANE_SECONDS * len(scene.speakers))

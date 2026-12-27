@@ -895,6 +895,29 @@ steps each, on an M2 Ultra **that was busy with other work**, so only the order 
 The wait is about 0.6 ms whatever the grid. The C kernel stays the faster one on this machine; the
 Torch one is for a machine with a CUDA device, where it has not been run.
 
+### The exact sweep of the pressure-only C kernel, 4 to 6 times faster
+
+An absorbing wall or a solid takes the exact sweep, which was far from the fast one of an empty rigid
+room, for three reasons, none of them the arithmetic:
+
+- a cell at a time, with tests on its six faces: the compiler made no vector code. Now one plain loop
+  in the air, and one loop per face elsewhere, in the reference's order of operations;
+- the masks of the solids were read everywhere. Now only in the span of each row that touches a solid;
+- the wall cells were finished on one thread, and the solids zeroed in a sweep of their own. Now
+  each plane is finished while it is in cache, with one meeting of the threads per step.
+
+The results have the same bits. Billions of cells per second, 3.8 M cells, best of 9, old and new in turn,
+on an M2 Ultra **that was busy with other work**: the ratios count, not the values.
+
+| Scene | fp32 before | after | fp64 before | after |
+| --- | --- | --- | --- | --- |
+| Absorbing walls, empty | 1.11 | 4.99 | 0.94 | 3.83 |
+| Absorbing walls, solids | 0.75 | 4.06 | 0.61 | 3.63 |
+| Open on six sides, solids | 0.69 | 1.16 | 0.57 | 0.75 |
+| Air absorption, solids (pressure-velocity) | 1.18 | 1.36 | 0.91 | 0.99 |
+
+With an open boundary the time now goes to the two loops of the absorbing layer, not touched here.
+
 ### Next
 
-Membranes in the front end.
+Membranes in the front end. The loops of the absorbing layer.

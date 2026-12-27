@@ -103,6 +103,7 @@ typedef struct {
     const uint8_t *z_open;
     const uint8_t *p_keep;
     int32_t has_rigid;
+    const int32_t *solid_span; /* as in acfdtd_scalar */
 
     /* Membranes: all the faces of membrane m, membrane_index[membrane_offset[m] ..
      * membrane_offset[m + 1]) in the velocity array of membrane_axis[m], take membrane_value[m],
@@ -125,8 +126,9 @@ int acfdtd_is_double(void) { return sizeof(REAL) == sizeof(double); }
  *
  * Each cell owns the three faces on its lower side, which is what makes this one loop nest
  * instead of three. The loop bounds, not a conditional, are what hold the wall faces at zero:
- * face 0 on an axis is simply never visited. With obstacles each row is multiplied by its open
- * factors while it is still in cache, after the damping: the reference's order. */
+ * face 0 on an axis is simply never visited. With obstacles the span of a row that touches them is
+ * multiplied by its open factors while it is still in cache, after the damping: the reference's
+ * order. */
 static void update_velocity(const acfdtd *s, int32_t i_start, int32_t i_end) {
     const int32_t ny = s->ny, nz = s->nz;
     const REAL c = s->vel_coef;
@@ -135,6 +137,11 @@ static void update_velocity(const acfdtd *s, int32_t i_start, int32_t i_end) {
         for (int32_t j = 0; j < ny; j++) {
             const int64_t cell = ((int64_t)i * ny + j) * nz;
             const REAL *p = s->p + cell;
+            int32_t low = 0, high = 0; /* every closed face of the row is in there */
+            if (s->has_rigid) {
+                low = s->solid_span[2 * ((int64_t)i * ny + j)];
+                high = s->solid_span[2 * ((int64_t)i * ny + j) + 1];
+            }
             const REAL fx = s->cell[0][i], fy = s->cell[1][j];
 
             REAL *vz = s->vz + ((int64_t)i * ny + j) * (nz + 1);
@@ -143,7 +150,7 @@ static void update_velocity(const acfdtd *s, int32_t i_start, int32_t i_end) {
                 vz[k] = (vz[k] - c * (p[k] - p[k - 1])) * (gz * s->face[2][k]);
             if (s->has_rigid) {
                 const uint8_t *open = s->z_open + ((int64_t)i * ny + j) * (nz - 1);
-                for (int32_t k = 1; k < nz; k++) vz[k] *= (REAL)open[k - 1];
+                for (int32_t k = low + 1; k < high; k++) vz[k] *= (REAL)open[k - 1];
             }
 
             if (j >= 1) {
@@ -154,7 +161,7 @@ static void update_velocity(const acfdtd *s, int32_t i_start, int32_t i_end) {
                     vy[k] = (vy[k] - c * (p[k] - pj[k])) * (gy * s->cell[2][k]);
                 if (s->has_rigid) {
                     const uint8_t *open = s->y_open + ((int64_t)i * (ny - 1) + j - 1) * nz;
-                    for (int32_t k = 0; k < nz; k++) vy[k] *= (REAL)open[k];
+                    for (int32_t k = low; k < high; k++) vy[k] *= (REAL)open[k];
                 }
             }
 
@@ -166,7 +173,7 @@ static void update_velocity(const acfdtd *s, int32_t i_start, int32_t i_end) {
                     vx[k] = (vx[k] - c * (p[k] - pi[k])) * (gx * s->cell[2][k]);
                 if (s->has_rigid) {
                     const uint8_t *open = s->x_open + ((int64_t)(i - 1) * ny + j) * nz;
-                    for (int32_t k = 0; k < nz; k++) vx[k] *= (REAL)open[k];
+                    for (int32_t k = low; k < high; k++) vx[k] *= (REAL)open[k];
                 }
             }
         }
@@ -223,9 +230,11 @@ static void damp_pressure(const acfdtd *s, int32_t i_start, int32_t i_end) {
 
 /* The reference's last act of a step with obstacles: `p[rigid] = 0`, a select so that it is +0. */
 static void zero_solid_pressure(const acfdtd *s, int32_t i_start, int32_t i_end) {
-    const int64_t plane = (int64_t)s->ny * s->nz;
-    for (int64_t c = (int64_t)i_start * plane; c < (int64_t)i_end * plane; c++)
-        if (s->p_keep[c] == 0) s->p[c] = 0;
+    for (int64_t r = (int64_t)i_start * s->ny; r < (int64_t)i_end * s->ny; r++) {
+        const int32_t *span = s->solid_span + 2 * r;
+        for (int64_t c = r * s->nz + span[0]; c < r * s->nz + span[1]; c++)
+            if (s->p_keep[c] == 0) s->p[c] = 0;
+    }
 }
 
 /* ------------------------------------------------------- the pressure-only variant ----- */
@@ -309,6 +318,10 @@ typedef struct {
     const uint8_t *z_open;
     const uint8_t *p_keep;
     int32_t has_rigid;
+    /* Where the solids are, so that the air elsewhere is spared the masks: row (i, j) has every
+     * solid cell and every cell with a closed face in [solid_span[2r], solid_span[2r + 1]),
+     * r = i ny + j; both are 0 in a row of air only. */
+    const int32_t *solid_span;
 
     /* Membranes: the cells of membrane m, front ones then back ones, are membrane_index
      * [membrane_offset[m] .. membrane_offset[m + 1]). Each gains membrane_value[m] = K du over its
@@ -419,7 +432,7 @@ static void scalar_sweep(const acfdtd_scalar *s, int32_t i_start, int32_t i_end)
  * The fast sweep above sums the six neighbours and subtracts 6 p; that is the same Laplacian
  * algebraically but about 2e-14 away from ScalarFDTD, which builds it as one flux per face, added
  * to the cell below and subtracted from the cell above, axis by axis. With walls the contract is
- * bit-identity with the reference, so this sweep and the wall pass both go through
+ * bit-identity with the reference, so the sweep and the wall pass both follow
  * neumann_laplacian, which reproduces that order exactly: per axis in x, y, z order,
  * `+= (upper - here)` if an upper neighbour exists, then `-= (here - lower)` if a lower one does.
  * With obstacles each difference is multiplied by its face's open factor first, as the reference
@@ -456,35 +469,91 @@ static inline REAL neumann_laplacian(const acfdtd_scalar *s, const REAL *cur, in
     return lap;
 }
 
-/* Every cell gets the rigid update `(2 p - p_old) + lam^2 lap`, as the reference's first pass does;
- * the wall pass then overwrites the wall cells. The x and y tests are per (i, j) and predictable;
- * the compiler hoists them, so only the two z ends pay for a branch that changes. */
-static void scalar_sweep_exact(const acfdtd_scalar *s, int32_t i_start, int32_t i_end) {
+/* Cells handled at a time by exact_cells: few enough for the Laplacians to stay in the L1 cache. */
+#define EXACT_BLOCK 256
+
+/* The rigid update `(2 p - p_old) + lam^2 lap` of cells [start, end) of row (i, j), with any wall or
+ * solid. It is neumann_laplacian with the loops exchanged: one plain loop per face over many cells,
+ * which the compiler turns into vector code, where a cell at a time has tests in the way. Each cell
+ * still sees the same operations in the same order, so the bits are the same. */
+static void exact_cells(const acfdtd_scalar *s, int32_t i, int32_t j, int32_t start, int32_t end,
+                        int masked) {
     const int32_t ny = s->ny, nz = s->nz;
     const int64_t stride_x = (int64_t)ny * nz;
+    const int64_t row = (int64_t)i * stride_x + (int64_t)j * nz;
     const REAL scale = s->lambda_squared;
+    REAL lap[EXACT_BLOCK];
 
-    for (int32_t i = i_start; i < i_end; i++) {
-        for (int32_t j = 0; j < ny; j++) {
-            const int64_t base = (int64_t)i * stride_x + (int64_t)j * nz;
-            const REAL *cur = s->current + base;
-            REAL *out = s->previous + base;
-            for (int32_t k = 0; k < nz; k++) {
-                const REAL lap = neumann_laplacian(s, cur + k, i, j, k);
-                out[k] = (2 * cur[k] - out[k]) + scale * lap;
-            }
+    for (int32_t from = start; from < end; from += EXACT_BLOCK) {
+        const int32_t n = (end - from < EXACT_BLOCK) ? end - from : EXACT_BLOCK;
+        const REAL *restrict cur = s->current + row + from;
+        REAL *restrict out = s->previous + row + from;
+        const REAL *xu = cur + stride_x, *xl = cur - stride_x, *yu = cur + nz, *yl = cur - nz;
+        /* The last cell of the row has no face above it, the first none below. */
+        const int32_t zu_end = (from + n == nz) ? n - 1 : n;
+        const int32_t zl_start = (from == 0) ? 1 : 0;
+
+        for (int32_t k = 0; k < n; k++) lap[k] = 0;
+        if (masked) {
+            const uint8_t *ox = s->x_open + row + from;
+            const uint8_t *oy = s->y_open + ((int64_t)i * (ny - 1) + j) * nz + from;
+            const uint8_t *oz = s->z_open + ((int64_t)i * ny + j) * (nz - 1) + from;
+            if (i < s->nx - 1)
+                for (int32_t k = 0; k < n; k++) lap[k] += (REAL)ox[k] * (xu[k] - cur[k]);
+            if (i > 0)
+                for (int32_t k = 0; k < n; k++) lap[k] -= (REAL)ox[k - stride_x] * (cur[k] - xl[k]);
+            if (j < ny - 1)
+                for (int32_t k = 0; k < n; k++) lap[k] += (REAL)oy[k] * (yu[k] - cur[k]);
+            if (j > 0)
+                for (int32_t k = 0; k < n; k++) lap[k] -= (REAL)oy[k - nz] * (cur[k] - yl[k]);
+            for (int32_t k = 0; k < zu_end; k++) lap[k] += (REAL)oz[k] * (cur[k + 1] - cur[k]);
+            for (int32_t k = zl_start; k < n; k++)
+                lap[k] -= (REAL)oz[k - 1] * (cur[k] - cur[k - 1]);
+        } else {
+            if (i < s->nx - 1)
+                for (int32_t k = 0; k < n; k++) lap[k] += xu[k] - cur[k];
+            if (i > 0)
+                for (int32_t k = 0; k < n; k++) lap[k] -= cur[k] - xl[k];
+            if (j < ny - 1)
+                for (int32_t k = 0; k < n; k++) lap[k] += yu[k] - cur[k];
+            if (j > 0)
+                for (int32_t k = 0; k < n; k++) lap[k] -= cur[k] - yl[k];
+            for (int32_t k = 0; k < zu_end; k++) lap[k] += cur[k + 1] - cur[k];
+            for (int32_t k = zl_start; k < n; k++) lap[k] -= cur[k] - cur[k - 1];
         }
+        for (int32_t k = 0; k < n; k++) out[k] = (2 * cur[k] - out[k]) + scale * lap[k];
+    }
+}
+
+/* The same for cells of air with six open faces, where nothing needs a test: one loop. */
+static void exact_air(const acfdtd_scalar *s, int32_t i, int32_t j, int32_t start, int32_t end) {
+    const int64_t stride_x = (int64_t)s->ny * s->nz;
+    const int64_t stride_y = s->nz;
+    const REAL scale = s->lambda_squared;
+    const REAL *restrict cur = s->current + (int64_t)i * stride_x + (int64_t)j * stride_y;
+    REAL *restrict out = s->previous + (int64_t)i * stride_x + (int64_t)j * stride_y;
+    for (int32_t k = start; k < end; k++) {
+        const REAL here = cur[k];
+        REAL lap = 0; /* 0 + d is not d when d is -0 */
+        lap += cur[k + stride_x] - here;
+        lap -= here - cur[k - stride_x];
+        lap += cur[k + stride_y] - here;
+        lap -= here - cur[k - stride_y];
+        lap += cur[k + 1] - here;
+        lap -= here - cur[k - 1];
+        out[k] = (2 * here - out[k]) + scale * lap;
     }
 }
 
 /* The wall cells, after the sweep: `((2 p - (1 - a) p_old) + lam^2 lap) / (1 + a)`, in the
  * reference's order. The Laplacian is recomputed from `current` (still p^n) rather than kept from
  * the sweep: the wall is a surface, so this is cheap, and the sweep stays free of a per-cell test.
- * p_old is the copy saved before the sweep, since `previous` now holds the rigid p^{n+1}. */
-static void finish_scalar_walls(const acfdtd_scalar *s) {
+ * p_old is the copy saved before the sweep, since `previous` now holds the rigid p^{n+1}.
+ * Entries [start, end) of the table: those of one plane. */
+static void finish_scalar_walls(const acfdtd_scalar *s, int64_t start, int64_t end) {
     const int64_t stride_x = (int64_t)s->ny * s->nz;
     const REAL scale = s->lambda_squared;
-    for (int64_t w = 0; w < s->n_wall; w++) {
+    for (int64_t w = start; w < end; w++) {
         const int64_t index = s->wall_index[w];
         const int32_t i = (int32_t)(index / stride_x);
         const int32_t j = (int32_t)((index % stride_x) / s->nz);
@@ -499,9 +568,78 @@ static void finish_scalar_walls(const acfdtd_scalar *s) {
 /* The reference's last act of a step with obstacles: `p_new[rigid] = 0`. A select rather than a
  * product, so a solid cell is +0 whatever it held (a product would keep -0 or a NaN). */
 static void zero_rigid_pressure(const acfdtd_scalar *s, int32_t i_start, int32_t i_end) {
-    const int64_t plane = (int64_t)s->ny * s->nz;
-    for (int64_t c = (int64_t)i_start * plane; c < (int64_t)i_end * plane; c++)
-        if (s->p_keep[c] == 0) s->previous[c] = 0;
+    for (int64_t r = (int64_t)i_start * s->ny; r < (int64_t)i_end * s->ny; r++) {
+        const int32_t *span = s->solid_span + 2 * r;
+        for (int64_t c = r * s->nz + span[0]; c < r * s->nz + span[1]; c++)
+            if (s->p_keep[c] == 0) s->previous[c] = 0;
+    }
+}
+
+/* The first entry of the wall table at or after a cell. The table is in increasing order. */
+static int64_t first_wall_from(const acfdtd_scalar *s, int64_t cell) {
+    int64_t low = 0, high = s->n_wall;
+    while (low < high) {
+        const int64_t middle = low + (high - low) / 2;
+        if (s->wall_index[middle] < cell)
+            low = middle + 1;
+        else
+            high = middle;
+    }
+    return low;
+}
+
+/* Whether the solids can be zeroed plane by plane in the sweep: nothing but a source then writes to
+ * them later in the step. */
+static int zeroes_in_sweep(const acfdtd_scalar *s) {
+    return s->has_rigid && !s->n_cpml_regions && !s->n_membranes;
+}
+
+/* One cell of the same update, for the two ends of a row. */
+static void exact_cell(const acfdtd_scalar *s, int32_t i, int32_t j, int32_t k) {
+    const int64_t index = ((int64_t)i * s->ny + j) * s->nz + k;
+    const REAL *cur = s->current + index;
+    const REAL lap = neumann_laplacian(s, cur, i, j, k);
+    s->previous[index] = (2 * cur[0] - s->previous[index]) + s->lambda_squared * lap;
+}
+
+/* Every cell of a plane gets the rigid update, as in the reference's first pass; the wall pass then
+ * overwrites the wall cells, from p^{n-1} saved just before. The reference does each pass on the
+ * whole room, but a plane reads only p^n from its neighbours: one plane after the other gives the
+ * same bits, with one meeting of the threads per step and the data still in cache.
+ *
+ * A row is cut where the solids touch it: masks in that span only, the plain loop in the air
+ * around it. */
+static void scalar_sweep_exact(const acfdtd_scalar *s, int32_t i_start, int32_t i_end) {
+    const int32_t ny = s->ny, nz = s->nz;
+    const int64_t stride_x = (int64_t)ny * nz;
+    int64_t wall = s->n_wall ? first_wall_from(s, i_start * stride_x) : 0;
+    for (int32_t i = i_start; i < i_end; i++) {
+        const int64_t first_wall = wall;
+        for (; wall < s->n_wall && s->wall_index[wall] < (i + 1) * stride_x; wall++)
+            s->wall_scratch[wall] = s->previous[s->wall_index[wall]];
+
+        for (int32_t j = 0; j < ny; j++) {
+            int32_t low = 0, high = 0;
+            if (s->has_rigid) {
+                const int32_t *span = s->solid_span + 2 * ((int64_t)i * ny + j);
+                low = span[0];
+                high = span[1];
+            }
+            if (i == 0 || i == s->nx - 1 || j == 0 || j == ny - 1 || nz < 3) {
+                exact_cells(s, i, j, 0, nz, low < high);
+                continue;
+            }
+            if (low == high) low = high = 1; /* all of it is after the span */
+            if (low > 0) exact_cell(s, i, j, 0);
+            exact_air(s, i, j, 1, low);
+            exact_cells(s, i, j, low, high, 1);
+            exact_air(s, i, j, high, nz - 1);
+            if (high < nz) exact_cell(s, i, j, nz - 1);
+        }
+
+        finish_scalar_walls(s, first_wall, wall);
+        if (zeroes_in_sweep(s)) zero_rigid_pressure(s, i, i + 1);
+    }
 }
 
 /* Fold the change of velocity of each membrane into the new level, front cells then back cells, in
@@ -905,11 +1043,7 @@ void acfdtd_scalar_run(acfdtd_scalar *s, int64_t first, int64_t last) {
 
         /* A shell needs the exact sweep too: its interior neighbours are compared to the bit. */
         if (s->n_wall || s->has_rigid || s->n_cpml_regions) {
-            /* Save p^{n-1} at the wall cells before the sweep overwrites `previous`. */
-            for (int64_t w = 0; w < s->n_wall; w++)
-                s->wall_scratch[w] = s->previous[s->wall_index[w]];
             dispatch(s, exact_wave_sweep, s->nx);
-            finish_scalar_walls(s);
         } else {
             dispatch(s, wave_sweep, s->nx);
         }
@@ -938,7 +1072,12 @@ void acfdtd_scalar_run(acfdtd_scalar *s, int64_t first, int64_t last) {
         }
 
         /* Last, after walls and sources: a source in a solid cell is undone here, as there. */
-        if (s->has_rigid) dispatch(s, zero_rigid_sweep, s->nx);
+        if (zeroes_in_sweep(s)) {
+            for (int64_t src = 0; src < s->n_sources; src++)
+                if (s->p_keep[s->source_index[src]] == 0) s->previous[s->source_index[src]] = 0;
+        } else if (s->has_rigid) {
+            dispatch(s, zero_rigid_sweep, s->nx);
+        }
 
         REAL *swap = s->current;
         s->current = s->previous;

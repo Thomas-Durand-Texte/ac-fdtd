@@ -188,6 +188,7 @@ def _structure(dtype: np.dtype) -> type[ctypes.Structure]:
             ("z_open", _MASK_POINTER),
             ("p_keep", _MASK_POINTER),
             ("has_rigid", ctypes.c_int32),
+            ("solid_span", ctypes.POINTER(ctypes.c_int32)),
             ("n_membranes", ctypes.c_int64),
             ("membrane_offset", index_pointer),
             ("membrane_index", index_pointer),
@@ -289,6 +290,7 @@ def _scalar_structure(dtype: np.dtype) -> type[ctypes.Structure]:
             ("z_open", _MASK_POINTER),
             ("p_keep", _MASK_POINTER),
             ("has_rigid", ctypes.c_int32),
+            ("solid_span", ctypes.POINTER(ctypes.c_int32)),
             ("n_membranes", ctypes.c_int64),
             ("membrane_offset", ctypes.POINTER(ctypes.c_int64)),
             ("membrane_index", ctypes.POINTER(ctypes.c_int64)),
@@ -403,6 +405,24 @@ def _solid_masks(rigid: np.ndarray) -> tuple[list[np.ndarray], np.ndarray]:
         upper = tuple(slice(1, None) if a == axis else slice(None) for a in range(3))
         faces.append(np.ascontiguousarray(~(rigid[lower] | rigid[upper]), dtype=np.uint8))
     return faces, np.ascontiguousarray(~rigid, dtype=np.uint8)
+
+
+def _solid_spans(rigid: np.ndarray) -> np.ndarray:
+    """For each (x, y) row, the first cell the solids touch and one past the last; 0, 0 in free air.
+
+    A cell is touched when it is solid or has a face on a solid: only those need the masks, and the
+    kernels skip them everywhere else.
+    """
+    touched = rigid.copy()
+    for axis in range(3):
+        lower = tuple(slice(None, -1) if a == axis else slice(None) for a in range(3))
+        upper = tuple(slice(1, None) if a == axis else slice(None) for a in range(3))
+        touched[lower] |= rigid[upper]
+        touched[upper] |= rigid[lower]
+    some = touched.any(axis=2)
+    first = np.where(some, touched.argmax(axis=2), 0)
+    end = np.where(some, rigid.shape[2] - touched[:, :, ::-1].argmax(axis=2), 0)
+    return np.ascontiguousarray(np.stack([first, end], axis=2), dtype=np.int32)
 
 
 class _MembraneHost:
@@ -541,6 +561,7 @@ class CAcousticFDTD(_MembraneHost):
             self._cell = [pressure_factors[axis].astype(self.dtype) for axis in range(3)]
             self._face = [velocity_factors[axis][axis].astype(self.dtype) for axis in range(3)]
 
+        self._solid_span = np.zeros(2, dtype=np.int32)
         self._rigid_cells: np.ndarray | None = None
         # Placeholders, never read: they only keep the struct pointers valid.
         self._open, self._p_keep = [np.ones(1, dtype=np.uint8)] * 3, np.ones(1, dtype=np.uint8)
@@ -552,6 +573,7 @@ class CAcousticFDTD(_MembraneHost):
                 )
             self._rigid_cells = rigid
             self._open, self._p_keep = _solid_masks(rigid)
+            self._solid_span = _solid_spans(rigid)
         self._init_membranes()
         self._membrane_axis = np.zeros(0, dtype=np.int32)
 
@@ -682,6 +704,7 @@ class CAcousticFDTD(_MembraneHost):
             z_open=self._open[2].ctypes.data_as(_MASK_POINTER),
             p_keep=self._p_keep.ctypes.data_as(_MASK_POINTER),
             has_rigid=int(self._rigid_cells is not None),
+            solid_span=self._solid_span.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             n_membranes=len(self._membranes),
             membrane_offset=self._indices(self._membrane_offset),
             membrane_index=self._indices(self._membrane_index),
@@ -1024,9 +1047,10 @@ class CScalarFDTD(_MembraneHost):
     it is bit-identical to ``ScalarFDTD`` in fp64; the all-rigid room keeps a faster sweep that
     agrees to round-off. Rigid obstacles (``rigid_cells``) close every face touching a solid cell
     and zero the solid cells after each step, as the reference does; a mask with any solid cell
-    selects the exact sweep, so it is bit-identical too, all-rigid room included. Absorbing
-    obstacles (``obstacle_admittance``, xi per solid cell) are folded into the wall table exactly
-    as the reference folds them, so the C wall pass handles them with no code of its own.
+    selects the exact sweep, so it is bit-identical too, all-rigid room included. Only the part of
+    each row that touches a solid pays for the masks (:func:`_solid_spans`). Absorbing obstacles
+    (``obstacle_admittance``, xi per solid cell) are folded into the wall table exactly as the
+    reference folds them, so the C wall pass handles them with no code of its own.
 
     An open boundary (``absorbing_boundary``) is the reference's CFS-CPML shell, bit-identical in
     fp64: a p-v + CPML update on the shell cells overwriting the scalar update there, with the
@@ -1093,6 +1117,7 @@ class CScalarFDTD(_MembraneHost):
         placeholder = np.ones(1, dtype=np.uint8)
         self._open = [placeholder, placeholder, placeholder]
         self._p_keep = placeholder
+        self._solid_span = np.zeros(2, dtype=np.int32)
         self._has_rigid = False
         self._rigid_cells: np.ndarray | None = None
         if rigid_cells is not None:
@@ -1105,6 +1130,7 @@ class CScalarFDTD(_MembraneHost):
             if rigid.any():
                 self._has_rigid = True
                 self._open, self._p_keep = _solid_masks(rigid)
+                self._solid_span = _solid_spans(rigid)
 
         # Flat indices of the solids that absorb, kept so that add_membrane can refuse them.
         self._absorbing_solids = np.empty(0, dtype=np.int64)
@@ -1456,6 +1482,7 @@ class CScalarFDTD(_MembraneHost):
             z_open=self._open[2].ctypes.data_as(_MASK_POINTER),
             p_keep=self._p_keep.ctypes.data_as(_MASK_POINTER),
             has_rigid=int(self._has_rigid),
+            solid_span=self._solid_span.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             n_membranes=len(self._membranes),
             membrane_offset=self._membrane_offset.ctypes.data_as(index_pointer),
             membrane_index=self._membrane_index.ctypes.data_as(index_pointer),

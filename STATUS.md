@@ -4,7 +4,7 @@ The stable state file: where the project is, what is known to work, what is not 
 and what to do next. [`PROGRESS.md`](PROGRESS.md) is the append-only log of what was measured
 and when; this file is the current picture and gets rewritten.
 
-**Last updated:** after M9 (membranes validated). 773 tests pass, `ruff` clean.
+**Last updated:** after the faster exact sweep of the 3D pressure-only C kernel. 791 tests pass, `ruff` clean.
 
 ---
 
