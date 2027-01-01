@@ -46,8 +46,8 @@ class Medium:
     ) -> Medium:
         """Air at a given temperature (°C) and static pressure (Pa).
 
-        Humidity is deliberately ignored here: it shifts the sound speed by well under 0.1 %
-        at ordinary conditions, which is far below the discretisation error, while its real
+        Humidity is deliberately ignored here: it raises the sound speed by 0.2 % at 20 °C and 50 %,
+        0.5 % in hot damp air, which is below the discretisation error, while its real
         effect — absorption — is several orders of magnitude larger and belongs to the air
         absorption model rather than to c.
         """

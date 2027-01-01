@@ -1031,6 +1031,26 @@ saw nothing; `tests/test_three_level.py` compares with the first-order scheme. T
 layer reads its stored velocity; elsewhere it must be added before the first step, as the velocity of a
 field on its way is not known. A start can no longer be set during a run.
 
+### Reverberation times and levels of the short path
+
+Found by the review in `simulate_impulse_response` and `metrics.py`:
+
+| Case | Before | Now |
+| --- | --- | --- |
+| TR20 of the deconvolved response, 5 × 4 × 3 m, 0.15, 300 Hz | 2.5 s | 0.39 s (raw recording: 0.39 s) |
+| TR30 of an exponential of 1 s, run of 0.5 s | 0.88 s | refused: too short |
+| EDT and C50, direct sound after 60 ms | 0.8 s for 0.5 s, −∞ dB | counted from the direct sound |
+| Level of a response, band of 400 or 800 Hz | 18 dB apart | the same: it is per m³/s |
+| Sabine and Eyring in water | as in air | with the sound speed of the medium |
+
+The band of a deconvolved response was cut dead at its top, and what rings before time zero came back at the
+end, where the room has decayed. The last tenth of the band now fades out, and the transform has room for
+negative times; `transfer_function` gives the spectrum itself, up to the end of the band.
+
+`partial_skin` takes 1 − α for the reflection of the pressure, where the energy asks for √(1 − α). That was
+tried and dropped: at 0.99 the skin is then no better than a locally reacting wall (−13.7 dB against −13.1),
+which is all it is for. What it really absorbs at normal incidence is in its documentation.
+
 ### Next
 
 Membranes in the front end.

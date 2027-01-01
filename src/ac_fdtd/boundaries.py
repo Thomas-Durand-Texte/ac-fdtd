@@ -114,7 +114,7 @@ def random_incidence_absorption(normalised_admittance: float, n_angles: int = 10
     cosines = np.cos(angles)
     reflection = (cosines - normalised_admittance) / (cosines + normalised_admittance)
     absorption = 1.0 - reflection**2
-    return float(np.trapezoid(absorption * np.sin(2.0 * angles), angles))
+    return float(np.sum(absorption * np.sin(2.0 * angles))) * (math.pi / 2.0) / n_angles
 
 
 @dataclass(frozen=True)

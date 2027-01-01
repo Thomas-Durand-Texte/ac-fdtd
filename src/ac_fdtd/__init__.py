@@ -30,7 +30,7 @@ from .scalar import ScalarFDTD
 from .scalar2d import ScalarFDTD2D
 from .scheme import AcousticFDTD
 from .scheme2d import AcousticFDTD2D
-from .sources import band_limited_impulse, deconvolve, gaussian_pulse
+from .sources import band_limited_impulse, deconvolve, gaussian_pulse, transfer_function
 
 __all__ = [
     "AIR",
@@ -68,6 +68,7 @@ __all__ = [
     "mode_initial_state",
     "resample",
     "simulate_impulse_response",
+    "transfer_function",
     "write_wav",
     "random_incidence_absorption",
     "reflection_coefficient",

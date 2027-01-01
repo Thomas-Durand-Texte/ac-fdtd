@@ -16,9 +16,9 @@ Two traps are worth naming, because both were live in this repository before thi
   differs by a factor of 1.7. Feeding Sabine the normal-incidence figure made a correct
   simulation look twice as absorbent as it should be.
 * **Decay rates are measured on the raw recording, not the deconvolved response.** Deconvolution
-  divides two spectra and leaves a small broadband residue where the excitation had little
-  energy; that residue never decays, so backward integration reaches it and flattens out, and
-  the TR30 fit then reports the noise floor as a reverberation time. The excitation is a few
+  cuts the band at its top, and what rings there decays more slowly than a dead room. It is faded
+  now and far below the fit; before, the TR30 fit reported the ringing as a reverberation time.
+  The raw recording has none of it. The excitation is a few
   milliseconds long, so it affects the first few milliseconds of the decay and nothing else.
 
 Run: ``uv run python scripts/validate_reverberation.py``  (a few minutes)

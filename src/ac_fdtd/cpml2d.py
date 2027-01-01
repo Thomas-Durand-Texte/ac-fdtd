@@ -101,7 +101,10 @@ class AbsorbingBoundary2D:
 
         Unlike a locally-reacting wall at the same absorption, this does not collapse to near-total
         reflection at grazing incidence. ``absorption`` is the design figure; the realised value is
-        measured, not promised, and depends on the angle distribution of the field.
+        measured, not promised, and depends on the angle distribution of the field. Of the energy of
+        a pulse at normal incidence, the defaults absorb more than asked: 0.15 for 0.1, 0.66 for
+        0.5, 0.91 for 0.8. A reflection of ``sqrt(1 - absorption)``, which is what the energy asks
+        of the pressure, gives less than asked, and loses the advantage over a wall near 1.
         """
         if not 0.0 < absorption < 1.0:
             raise ValueError(f"absorption must be in (0, 1), got {absorption}")

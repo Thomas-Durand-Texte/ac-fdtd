@@ -86,13 +86,21 @@ class Room:
     def sabine_reverberation_time(self, frequency: float = 1000.0) -> float:
         """Sabine's estimate at one frequency, in seconds — a prediction, not a result."""
         return sabine_time(
-            self.volume, self.surface, self.diffuse_absorption, self.air_coefficient(frequency)
+            self.volume,
+            self.surface,
+            self.diffuse_absorption,
+            self.air_coefficient(frequency),
+            sound_speed=self.medium.sound_speed,
         )
 
     def eyring_reverberation_time(self, frequency: float = 1000.0) -> float:
         """Eyring's estimate at one frequency, in seconds."""
         return eyring_time(
-            self.volume, self.surface, self.diffuse_absorption, self.air_coefficient(frequency)
+            self.volume,
+            self.surface,
+            self.diffuse_absorption,
+            self.air_coefficient(frequency),
+            sound_speed=self.medium.sound_speed,
         )
 
 
@@ -101,9 +109,11 @@ class ImpulseResponse:
     """Impulse responses at one or more receivers, and what produced them.
 
     Attributes:
-        signals: ``(receiver, sample)``, deconvolved, at :attr:`sample_rate`.
-        recorded: The raw pressure before deconvolution, same shape.
-        excitation: The signal that was injected.
+        signals: ``(receiver, sample)``, deconvolved, at :attr:`sample_rate`: the pressure in Pa for
+            one sample of 1 m^3/s. Convolved with a volume velocity at that rate it gives a
+            pressure, the same whatever the grid.
+        recorded: The raw pressure before deconvolution, in Pa, same shape.
+        excitation: The volume velocity that was injected, in m^3/s.
         sample_rate: In Hz, and not a round number — the grid chose it.
         max_frequency: Above this the response is zero by construction, because above this the
             grid was not asked to be right.
@@ -159,7 +169,8 @@ def simulate_impulse_response(
     n_steps = int(round(duration / solver.dt))
 
     excitation = band_limited_impulse(n_steps, solver.dt, max_frequency)
-    solver.add_volume_source(source, excitation)
+    # The scheme takes it per unit volume of the cell it enters.
+    solver.add_volume_source(source, excitation / grid.dx**3)
     for receiver in receivers:
         solver.add_pressure_receiver(receiver)
 

@@ -6,6 +6,7 @@ from scipy.io import wavfile
 
 from ac_fdtd.boundaries import admittance_from_absorption, random_incidence_absorption
 from ac_fdtd.io import resample, write_wav
+from ac_fdtd.medium import Medium
 from ac_fdtd.metrics import (
     clarity,
     early_decay_time,
@@ -17,7 +18,12 @@ from ac_fdtd.metrics import (
     schroeder_frequency,
 )
 from ac_fdtd.room import Room, simulate_impulse_response
-from ac_fdtd.sources import band_limited_impulse, deconvolve, gaussian_pulse
+from ac_fdtd.sources import (
+    band_limited_impulse,
+    deconvolve,
+    gaussian_pulse,
+    transfer_function,
+)
 
 SAMPLE_RATE = 20000.0
 
@@ -159,3 +165,94 @@ def test_a_small_room_decays_at_roughly_the_predicted_rate():
     assert (
         0.6 * room.eyring_reverberation_time() < measured < 1.6 * room.sabine_reverberation_time()
     )
+
+
+@pytest.fixture(scope="module")
+def dead_room():
+    """Small and absorbing: the hardest case for what rings in a deconvolved response."""
+    room = Room(dimensions=(1.5, 1.25, 1.1), absorption=0.4, air=None)
+    return simulate_impulse_response(
+        room, source=(0.45, 0.4, 0.35), receivers=[(1.05, 0.85, 0.8)], max_frequency=1200.0
+    )
+
+
+@pytest.mark.parametrize("evaluation_range", [20.0, 30.0])
+def test_the_deconvolved_response_decays_as_the_recording_does(dead_room, evaluation_range):
+    rate = dead_room.sample_rate
+    expected = reverberation_time(dead_room.recorded[0], rate, evaluation_range)
+    measured = reverberation_time(dead_room.signals[0], rate, evaluation_range)
+    assert measured == pytest.approx(expected, rel=0.15)  # not the same band: the raw one is wider
+
+    tail = dead_room.signals[0][-dead_room.signals.shape[1] // 20 :]
+    assert np.sqrt(np.mean(tail**2)) < 1e-4 * np.abs(dead_room.signals).max()
+
+
+def test_the_transfer_function_is_the_spectrum_of_the_response(dead_room):
+    dt = 1.0 / dead_room.sample_rate
+    n = dead_room.recorded.shape[1]
+    frequencies, response = transfer_function(
+        dead_room.recorded, dead_room.excitation, dt, 1200.0, n_fft=2 * n
+    )
+    in_band = (frequencies > 50.0) & (frequencies < 0.85 * 1200.0)
+    spectrum = np.fft.rfft(dead_room.signals, 2 * n)
+    np.testing.assert_allclose(
+        spectrum[:, in_band], response[:, in_band], atol=0.02 * np.abs(response).max()
+    )
+    assert not response[:, frequencies > 1200.0].any()
+
+
+def test_the_level_of_a_response_does_not_depend_on_the_grid():
+    room = Room(dimensions=(1.0, 0.8, 0.9), absorption=0.5, air=None)
+    levels = []
+    for max_frequency in (500.0, 1000.0):
+        response = simulate_impulse_response(
+            room, (0.3, 0.3, 0.3), [(0.7, 0.5, 0.6)], max_frequency, duration=0.1
+        )
+        spectrum = np.abs(np.fft.rfft(response.signals[0], 20000))
+        frequencies = np.fft.rfftfreq(20000, 1.0 / response.sample_rate)
+        levels.append(spectrum[(frequencies > 100.0) & (frequencies < 400.0)].mean())
+    assert levels[1] == pytest.approx(levels[0], rel=0.1)
+
+
+def _exponential(reverberation: float, duration: float, delay: float = 0.0) -> np.ndarray:
+    instants = np.arange(round(duration * SAMPLE_RATE)) / SAMPLE_RATE
+    response = 10.0 ** (-3.0 * instants / reverberation)
+    return np.concatenate([np.zeros(round(delay * SAMPLE_RATE)), response])
+
+
+def test_a_response_too_short_for_the_range_is_refused():
+    for duration, evaluation_range in ((0.1, 20.0), (0.3, 20.0), (0.5, 20.0), (0.65, 30.0)):
+        with pytest.raises(ValueError, match="too short"):
+            reverberation_time(_exponential(1.0, duration), SAMPLE_RATE, evaluation_range)
+    for duration, evaluation_range in ((0.65, 20.0), (0.8, 30.0)):  # what is accepted is right
+        measured = reverberation_time(_exponential(1.0, duration), SAMPLE_RATE, evaluation_range)
+        assert measured == pytest.approx(1.0, rel=0.02)
+    with pytest.raises(ValueError, match="ends before"):
+        clarity(_exponential(1.0, 0.04), SAMPLE_RATE)
+
+
+@pytest.mark.parametrize("delay", [0.01, 0.06])
+def test_early_parameters_count_from_the_direct_sound(delay):
+    here, far = _exponential(0.5, 1.0), _exponential(0.5, 1.0, delay)
+    assert early_decay_time(far, SAMPLE_RATE) == pytest.approx(0.5, rel=1e-3)
+    assert clarity(far, SAMPLE_RATE) == pytest.approx(clarity(here, SAMPLE_RATE), abs=1e-9)
+
+
+def test_one_response_at_a_time():
+    for measure in (reverberation_time, early_decay_time, clarity):
+        with pytest.raises(ValueError, match="one response at a time"):
+            measure(np.ones((2, 100)), SAMPLE_RATE)
+        with pytest.raises(ValueError, match="silent"):
+            measure(np.zeros(100), SAMPLE_RATE)
+
+
+def test_the_statistical_formulae_know_the_medium():
+    """Without losses in the fluid the time goes as one over the sound speed."""
+    water = Medium(sound_speed=1480.0, density=998.0)
+    in_air, in_water = (
+        Room(dimensions=(5.0, 4.0, 3.0), absorption=0.15, air=None, medium=medium)
+        for medium in (Medium.air(), water)
+    )
+    speeds = water.sound_speed / in_air.medium.sound_speed
+    for name in ("sabine_reverberation_time", "eyring_reverberation_time"):
+        assert getattr(in_air, name)() == pytest.approx(speeds * getattr(in_water, name)())

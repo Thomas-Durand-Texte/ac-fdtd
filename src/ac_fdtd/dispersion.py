@@ -95,8 +95,9 @@ def phase_velocity_ratio(
         courant: Fraction of the stability limit, so ``c dt / dx = courant / sqrt(3)``.
 
     Returns:
-        ``c_numerical / c``. Below one everywhere except along the body diagonal at
-        ``courant = 1``, where it is exactly one.
+        ``c_numerical / c``. At order 2, below one everywhere except along the body diagonal at
+        ``courant = 1``, where it is exactly one. At order 4 the error of the time step is left
+        alone, and it is above one nearly everywhere.
     """
     direction = np.asarray(direction, dtype=float)
     direction = direction / np.linalg.norm(direction)

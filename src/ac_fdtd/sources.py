@@ -20,7 +20,13 @@ Deconvolution
 -------------
 The recorded pressure is the impulse response convolved with the excitation, so the excitation
 has to be divided back out. Dividing spectra is only well posed where the excitation actually
-has energy, which is what the regularisation and the band limit in :func:`deconvolve` are for.
+has energy, which is what the regularisation and the band limit in :func:`transfer_function` are
+for.
+
+A band that stops dead rings for ever in time, and a discrete transform is periodic: the ringing
+before the direct sound comes back at the end of the response, where the room has long decayed. So
+:func:`deconvolve` fades the top of the band out and leaves the transform room for what comes before
+time zero. Without either, the reverberation time of a room was read on that ringing.
 """
 
 from __future__ import annotations
@@ -31,10 +37,15 @@ __all__ = [
     "band_limited_impulse",
     "deconvolve",
     "gaussian_pulse",
+    "transfer_function",
 ]
 
 #: Level, relative to the peak of the spectrum, defining a Gaussian pulse's stated bandwidth.
 _BANDWIDTH_LEVEL_DB = 40.0
+
+#: The part of the band, at its top, over which a deconvolved response fades out. With a tenth the
+#: ringing stays below the decay of a room down to -90 dB; more of it changes nothing.
+_FADED_PART = 0.1
 
 
 def gaussian_pulse(n_steps: int, dt: float, max_frequency: float) -> np.ndarray:
@@ -52,7 +63,7 @@ def gaussian_pulse(n_steps: int, dt: float, max_frequency: float) -> np.ndarray:
 
 
 def band_limited_impulse(n_steps: int, dt: float, max_frequency: float) -> np.ndarray:
-    """A windowed sinc: flat to ``max_frequency``, then nothing.
+    """A windowed sinc: flat, 6 dB down at ``max_frequency``, and nothing from 1.25 times that on.
 
     The flat spectrum is what makes this the better excitation for an impulse response — every
     frequency in the band is driven equally hard, so the deconvolution has no weak spots.
@@ -77,6 +88,39 @@ def band_limited_impulse(n_steps: int, dt: float, max_frequency: float) -> np.nd
     return signal
 
 
+def transfer_function(
+    recorded: np.ndarray,
+    excitation: np.ndarray,
+    dt: float,
+    max_frequency: float,
+    regularisation: float = 1e-6,
+    n_fft: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """The spectrum of a recording divided by that of the excitation: ``(frequencies, response)``.
+
+    Args:
+        recorded: Pressure at a receiver, one sample per step. May be a stack of receivers,
+            with time along the last axis.
+        excitation: The signal that was injected, same length.
+        dt: Time step.
+        max_frequency: Everything above this is zeroed. The excitation has next to no energy there,
+            so anything the division produces is the ratio of two very small numbers.
+        regularisation: Floor on the excitation's power spectrum, relative to its peak. Guards
+            the same division inside the band.
+        n_fft: Length of the transforms, zeros being added to both signals. Default: theirs.
+    """
+    recorded = np.asarray(recorded, dtype=float)
+    n_fft = recorded.shape[-1] if n_fft is None else n_fft
+    spectrum = np.fft.rfft(recorded, n_fft, axis=-1)
+    source = np.fft.rfft(np.asarray(excitation, dtype=float), n_fft)
+    frequencies = np.fft.rfftfreq(n_fft, dt)
+
+    power = np.abs(source) ** 2
+    response = spectrum * np.conjugate(source) / (power + regularisation * power.max())
+    response[..., frequencies > max_frequency] = 0.0
+    return frequencies, response
+
+
 def deconvolve(
     recorded: np.ndarray,
     excitation: np.ndarray,
@@ -86,23 +130,14 @@ def deconvolve(
 ) -> np.ndarray:
     """Divide the excitation back out, returning the impulse response.
 
-    Args:
-        recorded: Pressure at a receiver, one sample per step. May be a stack of receivers,
-            with time along the last axis.
-        excitation: The signal that was injected, same length.
-        dt: Time step.
-        max_frequency: Everything above this is zeroed. The excitation has no energy there by
-            construction, so anything the division produces there is the ratio of two very
-            small numbers and belongs to no one.
-        regularisation: Floor on the excitation's power spectrum, relative to its peak. Guards
-            the same division inside the band.
+    The arguments are those of :func:`transfer_function`. The response is flat up to nine tenths of
+    ``max_frequency`` and fades to nothing there. For levels up to the very end of the band, or what
+    happens before time zero, read the transfer function.
     """
-    recorded = np.asarray(recorded, dtype=float)
-    spectrum = np.fft.rfft(recorded, axis=-1)
-    source = np.fft.rfft(np.asarray(excitation, dtype=float))
-    frequencies = np.fft.rfftfreq(recorded.shape[-1], dt)
-
-    power = np.abs(source) ** 2
-    response = spectrum * np.conjugate(source) / (power + regularisation * power.max())
-    response[..., frequencies > max_frequency] = 0.0
-    return np.fft.irfft(response, n=recorded.shape[-1], axis=-1)
+    n_samples = np.shape(recorded)[-1]
+    frequencies, response = transfer_function(
+        recorded, excitation, dt, max_frequency, regularisation, n_fft=2 * n_samples
+    )
+    into_fade = np.clip((frequencies / max_frequency - 1.0) / _FADED_PART + 1.0, 0.0, 1.0)
+    response *= 0.5 + 0.5 * np.cos(np.pi * into_fade)
+    return np.fft.irfft(response, n=2 * n_samples, axis=-1)[..., :n_samples]
