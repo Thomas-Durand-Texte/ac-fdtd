@@ -241,8 +241,6 @@ def check(
     grid = plan.grid
     estimate = Estimate(grid.shape, grid.n_cells, dx, plan.dt, plan.steps, backend, needed, seconds)
     forecast = _forecast(needed, limits, machine)
-    if not _check_layer(scene, plan, found):
-        return report(CheckStatus.INVALID)
     if not _check_memory(needed, hard_cap, reserve_cap, limits, forecast, found):
         return report(CheckStatus.REFUSED)
     _warn_time(scene, seconds, limits, found)
@@ -321,22 +319,6 @@ def _choose_backend(scene: Scene, found: _Findings) -> Backend | None:
     if found.errors:
         return None
     return Backend.C if has_compiler and not numpy_only else Backend.NUMPY
-
-
-def _check_layer(scene: Scene, plan: cost.Plan, found: _Findings) -> bool:
-    """The layer must fit twice in each direction, even one with no open face: the solver asks."""
-    layer = scene.domain.cpml_cells
-    smallest = min(plan.grid.shape)
-    if 2 * layer < smallest:
-        return True
-    axis = "xyz"[plan.grid.shape.index(smallest)]
-    found.add(
-        Code.GRID,
-        "domain.cpml_cells",
-        f"two layers of {layer} cells do not fit in the {smallest} cells of the grid along {axis}",
-        "use fewer cells, or a larger domain",
-    )
-    return False
 
 
 # -- the limits ------------------------------------------------------------------------------------

@@ -25,6 +25,11 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/ac_fdtd"]
 
+# Said file by file: by default everything that git does not ignore goes in, and the files that are
+# private to one checkout are ignored where hatchling does not look.
+[tool.hatch.build.targets.sdist]
+only-include = ["src/ac_fdtd", "tests", "scripts", "docs/figures", "README.md", "LICENSE"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"

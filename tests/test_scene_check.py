@@ -42,6 +42,7 @@ from ac_fdtd.scene import (
     signals,
 )
 from ac_fdtd.scene.machine import GB
+from ac_fdtd.scene.running import make_solver
 from ac_fdtd.scheme import AcousticFDTD
 from ac_fdtd.sources import gaussian_pulse
 
@@ -374,10 +375,15 @@ def test_dx_suits_the_walls():
     assert (error.code, error.path) == (Code.GRID, "grid") and "dx_m" in error.hint
 
 
-def test_a_layer_that_does_not_fit():
-    thin = {"size_m": [1, 1, 0.2], "open_faces": ["+x"], "wall_absorption": 0}
-    report, error = _error(_with(ROOM, domain=thin))
-    assert error.path == "domain.cpml_cells" and "along z" in error.message
+def test_an_open_duct_narrower_than_its_layers():
+    """The layers are outside the size asked, and only on the open sides: they always fit."""
+    duct = {"size_m": [1, 0.2, 0.2], "open_faces": ["-x", "+x"], "wall_absorption": 0}
+    report = _check(_with(ROOM, domain=duct))
+    assert report.ok
+    scene = load_scene(_with(ROOM, domain=duct))
+    solver, built = make_solver(scene, report.estimate)
+    assert built.grid.ny < 2 * built.cpml_cells
+    solver.run(5)
 
 
 def test_problems_of_the_geometry_have_their_place():
