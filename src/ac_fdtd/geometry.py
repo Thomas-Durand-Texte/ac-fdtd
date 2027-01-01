@@ -27,10 +27,10 @@ millionth of a cell. Curved surfaces become staircases, and their area does not 
 one when ``dx`` shrinks (a sphere's tends to 1.5 times it), although the volume does.
 
 **What is refused.** Geometry that would run and give a wrong answer: an object out of the domain, a
-wall that vanishes between two centres, a closed box or tube that leaks, a membrane in a wall that
-is not flat, or not free on both sides. All the problems are collected in one
-:class:`GeometryError`. What is only inexact, such as a wall of 1.5 cells, is a warning in the
-report.
+wall or a cavity that vanishes between two centres, a wall that leaks, a membrane on an open side,
+in a wall that is not flat, or not free on both sides. All the problems are collected in one
+:class:`GeometryError`. What is only inexact, such as a wall of 1.5 cells or a cavity 10 % too
+large, is a warning in the report.
 """
 
 from __future__ import annotations
@@ -70,8 +70,9 @@ __all__ = [
 #: should fall on a centre or on a cell face carry round-off, which must not decide.
 _TOLERANCE = 1e-6
 
-#: Relative error of a membrane's area above which the report warns.
-_AREA_WARNING = 0.05
+#: Relative error of a membrane's area, of the volume of a cavity or of a side of a block above
+#: which the report warns.
+_SIZE_WARNING = 0.05
 
 Point = tuple[float, float, float]
 Span = tuple[float, float]
@@ -145,8 +146,23 @@ class _Object:
         """The air enclosed by the walls, or ``None`` for a solid object."""
         return None
 
-    #: Whether the walls are meant to seal the cavity.
-    closed = False
+    @property
+    def hollow(self) -> bool:
+        """Whether walls separate the air inside from that outside, except on the open sides."""
+        return False
+
+    @property
+    def open_sides(self) -> frozenset[Side]:
+        """Where a hollow object has no wall."""
+        return frozenset()
+
+    def extents(self) -> list[tuple[int, Span]]:
+        """The sides of a block, as (axis, span along it): a thin one may lose much of itself."""
+        return []
+
+    def air_volume(self) -> float | None:
+        """Exact volume of the cavity, up to the open sides; ``None`` for a solid object."""
+        return None
 
     def walls(self) -> list[tuple[int, Span]]:
         """The flat walls, as (axis, span along it)."""
@@ -193,6 +209,9 @@ class SolidBox(_Object):
     def outer(self, centres, dx):
         return _within(centres, [(lo / dx, hi / dx) for lo, hi in self.spans()], _TOLERANCE)
 
+    def extents(self):
+        return list(enumerate(self.spans()))
+
     def smallest(self) -> float:
         return min(hi - lo for lo, hi in self.spans())
 
@@ -224,8 +243,18 @@ class Box(SolidBox):
             raise ValueError(f"{self.id}: walls of {self.wall} m leave no room inside")
 
     @property
-    def closed(self) -> bool:
-        return not self.open_faces
+    def hollow(self) -> bool:
+        return True
+
+    @property
+    def open_sides(self):
+        return frozenset(self.open_faces)
+
+    def extents(self):
+        return []  # its walls are looked at one by one
+
+    def air_volume(self) -> float:
+        return math.prod(hi - lo for lo, hi in self._inner(0.0))
 
     def _inner(self, beyond: float) -> list[Span]:
         """The cavity, going ``beyond`` the outer surface on the open sides."""
@@ -305,8 +334,21 @@ class Cylinder(_Object):
             raise ValueError(f"{self.id}: walls of {self.wall} m leave no room inside")
 
     @property
-    def closed(self) -> bool:
-        return self.wall is not None and all(self.capped)
+    def hollow(self) -> bool:
+        return self.wall is not None
+
+    @property
+    def open_sides(self):
+        if self.wall is None:
+            return frozenset()
+        ends = [side for side in Side if side.axis == self.axis]
+        return frozenset(side for side in ends if not self.capped[side.sign > 0])
+
+    def air_volume(self) -> float | None:
+        if self.wall is None:
+            return None
+        lo, hi = self._inner(0.0)
+        return math.pi * (self.radius - self.wall) ** 2 * (hi - lo)
 
     def spans(self) -> list[Span]:
         spans = [self.span] * 3
@@ -577,7 +619,9 @@ class ObjectReport:
 
     ``volume`` and ``area`` are ``None`` for a baffle across the whole grid. ``grid_area`` counts
     every face of the staircase, so on a curved surface it stays above the true area at any ``dx``.
-    ``smallest`` is the smallest dimension, walls included, in cells.
+    The hole a cone or a dome leaves in the wall is taken off its host. ``smallest`` is the smallest
+    dimension, walls included, in cells. ``air_volume`` is that of the cavity without its membranes,
+    ``None`` for a solid object.
     """
 
     id: str
@@ -586,6 +630,8 @@ class ObjectReport:
     area: float | None
     grid_area: float
     smallest: float
+    air_volume: float | None
+    grid_air_volume: float | None
 
 
 @dataclass(frozen=True)
@@ -652,6 +698,8 @@ class BuiltGeometry:
             margin = _TOLERANCE * self.grid.dx
             if not -margin <= x <= size + margin:
                 raise ValueError(f"{point} is outside the domain of {self.report.size} m")
+            # To the centre of the first or last cell: an edge is in it, not in the layer beyond.
+            x = min(max(x, 0.5 * self.grid.dx), size - 0.5 * self.grid.dx)
             shifted.append(x + _padding(self.cpml_cells, self.absorbing, axis)[0] * self.grid.dx)
         moved = (shifted[0], shifted[1], shifted[2])
         if self.rigid_cells[self.grid.cell_index(moved)]:
@@ -720,14 +768,21 @@ class _Plug:
 
     ``opened`` are the cells of the wall it leaves empty. ``front_air`` is the air in the hollow of
     a cone, which is outside the host although within its walls, and ``back_air`` the air under a
-    dome that stands out, which is inside the host although beyond them.
+    dome that stands out, which is inside the host although beyond them. ``shaped`` is false for a
+    flat one, which fills the hole of the wall.
     """
 
     cells: np.ndarray
     opened: np.ndarray
     front_air: np.ndarray
     back_air: np.ndarray
+    shaped: bool
     report: MembraneReport
+
+    @property
+    def hole(self) -> np.ndarray:
+        """All the cells nothing else may be in."""
+        return np.concatenate([self.cells, self.opened])
 
 
 def _faces(
@@ -765,13 +820,17 @@ def _faces(
 class _Builder:
     def __init__(self, size, dx, cpml_cells, absorbing) -> None:
         self.dx = dx
-        self.cells = [max(1, round(length / dx)) for length in size]
+        # To the nearest, and a half down: the last centre is then always before the edge asked, so
+        # an object that ends there reaches the last cell.
+        self.cells = [max(1, math.ceil(length / dx - 0.5 - _TOLERANCE)) for length in size]
         self.pads = [_padding(cpml_cells, absorbing, axis) for axis in range(3)]
         shape = [n + low + high for n, (low, high) in zip(self.cells, self.pads, strict=True)]
         self.grid = Grid(dx, *shape)
         self.problems: list[str] = []
         self.warnings: list[str] = []
         self.size = tuple(n * dx for n in self.cells)
+        #: What an object may go to: the edge asked, or the one built when it is further.
+        self.edges = [max(pair) for pair in zip(size, self.size, strict=True)]
         for axis, (asked, built) in enumerate(zip(size, self.size, strict=True)):
             if not _is_whole(asked / dx):
                 self.warnings.append(
@@ -807,23 +866,53 @@ class _Builder:
     def check_object(self, item: _Object, raster: _Raster) -> None:
         for axis, (lo, hi) in enumerate(item.spans()):
             for value in (lo, hi):
-                beyond = max(-value, value - self.size[axis]) / self.dx
+                beyond = max(-value, value - self.edges[axis]) / self.dx
                 if math.isfinite(value) and beyond > _TOLERANCE:
                     self.problems.append(
                         f"{item.id}: {value:g} m along {'xyz'[axis]} is outside the domain, "
-                        f"0 to {self.size[axis]:g} m"
+                        f"0 to {self.edges[axis]:g} m"
                     )
         if not raster.solid.any():
             self.problems.append(f"{item.id}: no cell centre is inside it, use a smaller dx")
             return
         self._check_walls(item)
+        self._check_cavity(item, raster)
+
+    def _check_cavity(self, item: _Object, raster: _Raster) -> None:
+        asked = item.air_volume()
+        if asked is None:
+            return
+        built = self.air_in(raster)
+        if not built:
+            self.problems.append(f"{item.id}: no cell centre is in its cavity, use a smaller dx")
+        elif abs(built / asked - 1.0) > _SIZE_WARNING:
+            self.warnings.append(
+                f"{item.id}: the volume inside is {100.0 * (built / asked - 1.0):+.0f} % off, "
+                f"{built:.4g} m3 instead of {asked:.4g}: use inner sizes that are multiples of dx"
+            )
+
+    def physical(self, raster: _Raster) -> tuple[slice, slice, slice]:
+        """The part of a raster that is in the physical domain: a baffle also crosses the layer."""
+        return tuple(  # type: ignore[return-value]
+            slice(max(low - part.start, 0), max(low + n - part.start, 0))
+            for part, n, (low, _) in zip(raster.window, self.cells, self.pads, strict=True)
+        )
+
+    def air_in(self, raster: _Raster) -> float:
+        """Volume of the cavity, in m^3."""
+        part = self.physical(raster)
+        return int(np.count_nonzero(raster.outer[part] & ~raster.solid[part])) * self.dx**3
+
+    def inside(self, axis: int, span: Span) -> int:
+        """How many centres are strictly inside a span."""
+        centres, (lo, hi) = self.centres(axis), span
+        inside = (centres > lo / self.dx + _TOLERANCE) & (centres < hi / self.dx - _TOLERANCE)
+        return int(np.count_nonzero(inside))
 
     def _check_walls(self, item: _Object) -> None:
         inexact = []
         for axis, (lo, hi) in item.walls():
-            centres = self.centres(axis)
-            inside = (centres > lo / self.dx + _TOLERANCE) & (centres < hi / self.dx - _TOLERANCE)
-            count, asked = int(np.count_nonzero(inside)), (hi - lo) / self.dx
+            count, asked = self.inside(axis, (lo, hi)), (hi - lo) / self.dx
             where = f"{item.id}: the wall from {lo:g} to {hi:g} m along {'xyz'[axis]}"
             if count == 0:
                 # One cell thick or more, both its surfaces are on centres, which are then air.
@@ -835,6 +924,13 @@ class _Builder:
                 )
             elif abs(count - asked) > _TOLERANCE * max(1.0, asked):
                 inexact.append(f"{where} is {asked:.3g} cells thick and becomes {count}")
+        for axis, (lo, hi) in item.extents():
+            count, asked = self.inside(axis, (lo, hi)), (hi - lo) / self.dx
+            if abs(count / asked - 1.0) > _SIZE_WARNING:
+                inexact.append(
+                    f"{item.id}: along {'xyz'[axis]} it is {asked:.3g} cells thick and becomes "
+                    f"{count}"
+                )
         self.warnings += inexact
         curved = item.curved_wall()
         if curved is not None:
@@ -851,7 +947,7 @@ class _Builder:
     def check_leaks(
         self, item: _Object, raster: _Raster, rigid: np.ndarray, plugs: Sequence[_Plug]
     ) -> None:
-        """Air must not go from the cavity of a closed object to the outside.
+        """Air must not go from the cavity of an object to the outside, except by its open sides.
 
         Any way out crosses, somewhere, from an air cell of the outer region to an air cell that is
         not in it, through one face. So it is enough to look at those pairs, with no flood fill.
@@ -883,7 +979,13 @@ class _Builder:
         for axis in range(3):
             lower = tuple(slice(None, -1) if a == axis else slice(None) for a in range(3))
             upper = tuple(slice(1, None) if a == axis else slice(None) for a in range(3))
-            leak = air[lower] & air[upper] & (inside[lower] != inside[upper])
+            out = [(inside[upper], inside[lower]), (inside[lower], inside[upper])]  # by -, by +
+            way_out = np.zeros_like(inside[lower])
+            for side in Side:
+                if side.axis == axis and side not in item.open_sides:
+                    within, beyond = out[side.sign > 0]
+                    way_out |= within & ~beyond
+            leak = air[lower] & air[upper] & way_out
             if leak.any():
                 cell = np.argwhere(leak)[0] + start
                 point = [
@@ -891,19 +993,23 @@ class _Builder:
                     for i, pad in zip(cell, self.pads, strict=True)
                 ]
                 self.problems.append(
-                    f"{item.id}: it is closed but leaks through {np.count_nonzero(leak)} cell "
+                    f"{item.id}: its wall leaks through {np.count_nonzero(leak)} cell "
                     f"faces along {'xyz'[axis]}, one near ({', '.join(f'{x:.4g}' for x in point)}) "
                     "m: make the wall thicker, or dx smaller"
                 )
                 return
 
-    def report_object(self, item: _Object, raster: _Raster) -> ObjectReport:
-        # The physical domain only: a baffle also crosses the absorbing layer.
-        inner = tuple(
-            slice(max(low - part.start, 0), max(low + n - part.start, 0))
-            for part, n, (low, _) in zip(raster.window, self.cells, self.pads, strict=True)
-        )
-        solid = raster.solid[inner]
+    def report_object(self, item: _Object, raster: _Raster, plugs: Sequence[_Plug]) -> ObjectReport:
+        """``plugs`` are its membranes."""
+        air = self.air_in(raster) if item.hollow else None
+        opened = [plug.opened for plug in plugs if len(plug.opened)]
+        if opened:
+            solid = raster.solid.copy()
+            solid[tuple((np.concatenate(opened) - [part.start for part in raster.window]).T)] = (
+                False
+            )
+            raster = _Raster(raster.window, raster.outer, solid)
+        solid = raster.solid[self.physical(raster)]
         faces = 0
         for axis, (lo, _) in enumerate(item.spans()):
             # Every change between solid and not, the object's own edges included unless it goes on
@@ -920,11 +1026,18 @@ class _Builder:
             area=area,
             grid_area=faces * self.dx**2,
             smallest=item.smallest() / self.dx,
+            air_volume=item.air_volume(),
+            grid_air_volume=air,
         )
 
-    def plug(self, membrane: Membrane, host: _Raster) -> _Plug | None:
+    def plug(self, membrane: Membrane, item: _Object, host: _Raster) -> _Plug | None:
         """The cells of the membrane, and those of the host it replaces."""
         axis, sign = membrane.face.axis, membrane.face.sign
+        if membrane.face in item.open_sides:
+            self.problems.append(
+                f"{membrane.id}: {item.id} has no wall on its side {membrane.face}"
+            )
+            return None
         across = _others(axis)
         for a, c, half in zip(across, membrane.centre, membrane.shape.half_widths, strict=True):
             # Part of it would be cut off with no other sign than its area.
@@ -1002,7 +1115,7 @@ class _Builder:
             grid_depth=self.dx * (max(ends) - min(ends)),
         )
         error = report.grid_area / report.area - 1.0
-        if abs(error) > _AREA_WARNING:
+        if abs(error) > _SIZE_WARNING:
             self.warnings.append(
                 f"{membrane.id}: its area on the grid is {100.0 * error:+.1f} % off, "
                 f"{report.grid_area:.4g} m2 instead of {report.area:.4g}"
@@ -1020,8 +1133,20 @@ class _Builder:
             ),
             front_air=cells(first, front),
             back_air=cells(back, first),
+            shaped=not shape.is_flat,
             report=report,
         )
+
+    def touching(self, one: _Plug, other: _Plug) -> bool:
+        """Whether two membranes are side by side, with no wall between them."""
+        mine = np.ravel_multi_index(tuple(one.hole.T), self.grid.shape)
+        for step in np.vstack([np.eye(3, dtype=np.int64), -np.eye(3, dtype=np.int64)]):
+            moved = np.ravel_multi_index(
+                tuple((other.hole + step).T), self.grid.shape, mode="clip"
+            )  # clipped, a cell stays in its own hole
+            if np.isin(moved, mine).any():
+                return True
+        return False
 
     def in_layer(self, cells: np.ndarray) -> bool:
         """Whether any of these cells (flat indices) is in the absorbing layer."""
@@ -1124,39 +1249,53 @@ def build_geometry(
             raster = rasters[item.id]
             admittance[raster.window][raster.solid] = absorption.get(item.id, 0.0)
 
-    faces: dict[str, MembraneFaces] = {}
-    membrane_reports = []
+    # All the membranes are placed before any looks for the air on its two sides: another may be
+    # there, whichever was listed first.
+    by_id = {item.id: item for item in objects}
     plugs: dict[str, _Plug] = {}
     for membrane in membranes:
         host = rasters.get(membrane.host)
         if host is None:
             builder.problems.append(f"{membrane.id}: there is no object {membrane.host!r}")
             continue
-        built = builder.plug(membrane, host)
+        built = builder.plug(membrane, by_id[membrane.host], host)
         if built is None:
             continue
-        plug = np.zeros_like(rigid)
-        plug[tuple(built.opened.T)] = True  # for now: nothing else may be in the hole either
-        plug[tuple(built.cells.T)] = True
+        hole = np.zeros_like(rigid)  # what its solid leaves empty included: nothing may be there
+        hole[tuple(built.hole.T)] = True
         others = [
             name
             for name, raster in rasters.items()
-            if name != membrane.host and np.any(plug[raster.window] & raster.solid)
+            if name != membrane.host and np.any(hole[raster.window] & raster.solid)
         ]
-        others += [
-            name
-            for name, other in plugs.items()
-            if plug[tuple(np.concatenate([other.cells, other.opened]).T)].any()
-        ]
+        others += [name for name, other in plugs.items() if hole[tuple(other.hole.T)].any()]
         if others:
             builder.problems.append(f"{membrane.id}: it overlaps {', '.join(others)}")
             continue
+        # The edge of a shaped one is closed against the wall, which is not where another one is.
+        beside = [
+            name
+            for name, other in plugs.items()
+            if built.shaped and other.shaped and builder.touching(built, other)
+        ]
+        if beside:
+            builder.problems.append(
+                f"{membrane.id}: there is no wall between it and {', '.join(beside)}: move them "
+                "one cell apart"
+            )
+            continue
         plugs[membrane.id] = built
         if admittance is not None:
-            admittance[plug] = 0.0  # the solvers refuse a membrane that absorbs
-        plug[tuple(built.opened.T)] = False
+            admittance[hole] = 0.0  # the solvers refuse a membrane that absorbs
         rigid[tuple(built.opened.T)] = False
         rigid[tuple(built.cells.T)] = True
+
+    faces: dict[str, MembraneFaces] = {}
+    for membrane in membranes:
+        if membrane.id not in plugs:
+            continue
+        plug = np.zeros_like(rigid)
+        plug[tuple(plugs[membrane.id].cells.T)] = True
         try:
             found = membrane_faces(rigid, plug, membrane.face.axis, membrane.face.sign, dx)
         except ValueError as error:
@@ -1166,13 +1305,15 @@ def build_geometry(
             builder.problems.append(f"{membrane.id}: it touches the absorbing layer")
             continue
         faces[membrane.id] = found
-        membrane_reports.append(built.report)
 
+    own = {
+        item.id: [plugs[m.id] for m in membranes if m.host == item.id and m.id in plugs]
+        for item in objects
+    }
     if not builder.problems:  # else a wall already known to be missing is reported twice
         for item in objects:
-            if item.closed:
-                own = [plugs[m.id] for m in membranes if m.host == item.id]
-                builder.check_leaks(item, rasters[item.id], rigid, own)
+            if item.hollow:
+                builder.check_leaks(item, rasters[item.id], rigid, own[item.id])
     if builder.problems:
         raise GeometryError(builder.problems)
     return BuiltGeometry(
@@ -1184,8 +1325,10 @@ def build_geometry(
         absorbing=absorbing,
         report=GeometryReport(
             size=builder.size,
-            objects=tuple(builder.report_object(item, rasters[item.id]) for item in objects),
-            membranes=tuple(membrane_reports),
+            objects=tuple(
+                builder.report_object(item, rasters[item.id], own[item.id]) for item in objects
+            ),
+            membranes=tuple(plug.report for plug in plugs.values()),
             warnings=tuple(builder.warnings),
         ),
     )

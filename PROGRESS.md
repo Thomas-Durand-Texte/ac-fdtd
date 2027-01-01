@@ -1051,6 +1051,18 @@ negative times; `transfer_function` gives the spectrum itself, up to the end of 
 tried and dropped: at 0.99 the skin is then no better than a locally reacting wall (−13.7 dB against −13.1),
 which is all it is for. What it really absorbs at normal incidence is in its documentation.
 
+### Geometry that leaked or was not what was asked
+
+Nine findings of the review in `geometry.py`, none in how the membranes move. Refused now, and accepted without
+a word before: an open round tube whose one-cell wall lets the air through its side, a cavity or a port with
+no cell in it, a membrane on an open side (it was put in the opposite wall), two shaped membranes side by side with
+no wall between them (137 of 4000 random pairs leaked, none now), and two cones that collide, whichever is
+listed first. Warned about: a cavity whose volume is more than 5 % off, and a side of a solid block likewise.
+The report has the volume of the air inside, asked and built, and takes the hole of a cone off its host.
+
+An object that ends at the edge of the domain asked reaches the edge of the one built. Half a cell of the
+domain is rounded down for that. A point on the far edge of an open domain is in its last cell and no longer in the layer.
+
 ### Next
 
 Membranes in the front end.
