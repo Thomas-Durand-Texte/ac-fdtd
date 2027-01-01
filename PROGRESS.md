@@ -959,6 +959,46 @@ they already took a plug whose faces are at any depth. `build_geometry` makes it
 - In a closed box the four shapes give `rho c^2 Sd x / V` to 1e-10, `V` being the air left behind them.
 - It moves as one piece: a real cone bends above some frequency, and this one does not.
 
+### The 2D C kernels, 2 to 5 times faster on large planes, 5 to 30 on small ones
+
+On small planes the time did not go to the arithmetic: 16 threads were slower than one. In the order of
+what they bring there:
+
+- a thread without work slept at once, and waking it took about 100 µs, several times per step, where a
+  step of 300 x 300 cells takes 30 µs of work. Now it looks for work for a short while first;
+- a plane takes as many threads as it deserves: 2 for 100 x 100 cells, 5 for 300 x 300, 8 for 500 x 500;
+- a step is one sweep over the rows, all that is done on a row following closely, with one meeting of the
+  threads instead of 2 to 6;
+- plain loops, which the compiler turns into vector code, and the masks only where the solids are;
+- the two pressure levels no longer start at the same place in a page. The processor compares addresses by
+  their last bits first, so writing one level held back the reading of the other, 2 to 5 times slower for
+  some sizes only. This one is for 3D too: 2.5 times faster at 100³, 1.8 at 128³ (one thread, fp32).
+
+The pressure-only kernel has lost most of its code: a plane is a slab one cell thick, which the 3D functions do.
+
+The same bits as the NumPy references, on 700 random scenes (to 4e-15 with a layer or air, as before).
+Billions of cells per second, best of 12, old and new in turn, on an M2 Ultra **that was busy with other
+work**: the ratios count, not the values. The dip at 1000 x 1000 is that other work: with 8 threads at most,
+it gave 18.
+
+| Plane | Scene | fp32 before | after | fp64 before | after |
+| --- | --- | --- | --- | --- | --- |
+| 150 x 150 | empty | 0.28 | 5.09 | 0.28 | 3.05 |
+| 150 x 150 | open, solids | 0.07 | 1.85 | 0.07 | 1.35 |
+| 300 x 300 | empty | 1.12 | 10.3 | 1.11 | 6.07 |
+| 300 x 300 | open, solids | 0.28 | 5.09 | 0.28 | 3.32 |
+| 300 x 300 | solids (pressure-velocity) | 0.40 | 6.49 | 0.39 | 4.01 |
+| 1000 x 1000 | open, solids | 1.23 | 5.39 | 1.46 | 4.23 |
+| 2400 x 2400 | empty | 7.43 | 18.2 | 9.19 | 11.0 |
+| 2400 x 2400 | open, solids | 3.26 | 16.7 | 3.10 | 9.04 |
+| 2400 x 2400 | solids (pressure-velocity) | 3.19 | 12.4 | 2.14 | 6.91 |
+
+**Two errors of `CAcousticFDTD2D` came out**, both corrected, both absent from the other solvers:
+
+- prescribed sources of different lengths: a short one held its node at 0 until the longest had ended,
+  instead of letting it go. Runs with several such sources were wrong;
+- a driven face on a wall, inside the matched layer: once let go, its velocity was not damped.
+
 ### Next
 
 Membranes in the front end.

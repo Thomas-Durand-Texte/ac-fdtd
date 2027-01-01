@@ -5,7 +5,8 @@ available backend and reports GCU/s (cells times steps over wall time). These ar
 front end's backend selector interpolates (ac-fdtd-studio, ``engine/selection.py``), so re-run this
 rather than editing a table by hand, and quote one run — there is ~10 % run-to-run variance.
 
-There is no Torch 2D kernel yet, so only NumPy and C appear.
+There is no Torch 2D kernel yet, so only NumPy and C appear: the pressure-velocity kernel
+(``c``) and the pressure-only one (``s``).
 
 Usage:  uv run python scripts/backend_benchmark_2d.py
 """
@@ -36,26 +37,32 @@ def _gcups(make, side: int, steps: int) -> float:
     return (grid.n_cells * steps) / elapsed / 1e9
 
 
-def _c_backend(dtype: np.dtype):
+def _c_backend(solver, dtype: np.dtype):
     def make(grid: Grid2D):
-        return c_backend.CAcousticFDTD2D(grid, dtype=dtype)
+        return solver(grid, dtype=dtype)
 
     return make
 
 
 def main() -> None:
     have_c = c_backend.is_available()
-    print(f"{'side':>6} {'cells':>12} {'numpy':>9} {'c_fp64':>9} {'c_fp32':>9}")
+    print(
+        f"{'side':>6} {'cells':>12} {'numpy':>9} "
+        f"{'c_fp64':>9} {'c_fp32':>9} {'s_fp64':>9} {'s_fp32':>9}"
+    )
     for side in SIDES:
         cells = side * side
         steps = max(20, int(TARGET_UPDATES / cells))
         numpy_gcups = _gcups(AcousticFDTD2D, side, steps)
         if have_c:
-            c64 = f"{_gcups(_c_backend(np.float64), side, steps):>9.3f}"
-            c32 = f"{_gcups(_c_backend(np.float32), side, steps):>9.3f}"
+            compiled = [
+                f"{_gcups(_c_backend(solver, dtype), side, steps):>9.3f}"
+                for solver in (c_backend.CAcousticFDTD2D, c_backend.CScalarFDTD2D)
+                for dtype in (np.float64, np.float32)
+            ]
         else:
-            c64 = c32 = f"{'--':>9}"
-        print(f"{side:>6} {cells:>12,} {numpy_gcups:>9.3f} {c64} {c32}")
+            compiled = [f"{'--':>9}"] * 4
+        print(f"{side:>6} {cells:>12,} {numpy_gcups:>9.3f} {' '.join(compiled)}")
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ than one that differs by a lot, because it reads as a physics result.
 from __future__ import annotations
 
 import ctypes
+import functools
 import math
 import subprocess
 import sysconfig
@@ -240,21 +241,27 @@ def _structure_2d(dtype: np.dtype) -> type[ctypes.Structure]:
             ("vy_open", _MASK_POINTER),
             ("p_keep", _MASK_POINTER),
             ("has_rigid", ctypes.c_int32),
+            ("solid_span", ctypes.POINTER(ctypes.c_int32)),
             ("n_pres_pressure", ctypes.c_int64),
             ("n_pres_velocity", ctypes.c_int64),
             ("pres_length", ctypes.c_int64),
             ("pp_index", index_pointer),
             ("pp_start", index_pointer),
+            ("pp_length", index_pointer),
             ("pp_signal", pointer),
             ("pv_axis", ctypes.POINTER(ctypes.c_int32)),
             ("pv_index", index_pointer),
             ("pv_start", index_pointer),
+            ("pv_length", index_pointer),
             ("pv_signal", pointer),
+            ("pv_row", index_pointer),
+            ("absolute", ctypes.c_int64),
         ]
 
     return State2D
 
 
+@functools.cache  # one type per precision: the 2D structure has one as a field
 def _scalar_structure(dtype: np.dtype) -> type[ctypes.Structure]:
     real = ctypes.c_double if dtype == np.float64 else ctypes.c_float
 
@@ -332,30 +339,9 @@ def _scalar_structure_2d(dtype: np.dtype) -> type[ctypes.Structure]:
 
     class ScalarState2D(ctypes.Structure):
         _fields_ = [
-            ("nx", ctypes.c_int32),
-            ("ny", ctypes.c_int32),
-            ("n_wall", ctypes.c_int64),
-            ("n_sources", ctypes.c_int64),
-            ("n_receivers", ctypes.c_int64),
-            ("n_steps", ctypes.c_int64),
-            ("source_length", ctypes.c_int64),
-            ("lambda_squared", real),
-            ("src_coef", real),
+            ("wave", _scalar_structure(dtype)),
             ("vel_coef", real),
             ("pres_coef", real),
-            ("current", pointer),
-            ("previous", pointer),
-            ("x_open", _MASK_POINTER),
-            ("y_open", _MASK_POINTER),
-            ("p_keep", _MASK_POINTER),
-            ("has_rigid", ctypes.c_int32),
-            ("wall_index", index_pointer),
-            ("wall_a", pointer),
-            ("wall_scratch", pointer),
-            ("source_index", index_pointer),
-            ("source_signal", pointer),
-            ("receiver_index", index_pointer),
-            ("recording", pointer),
             ("n_faces", ctypes.c_int64),
             ("face_cell", index_pointer),
             ("face_lower", index_pointer),
@@ -372,29 +358,24 @@ def _scalar_structure_2d(dtype: np.dtype) -> type[ctypes.Structure]:
             ("window_length", index_pointer),
             ("window_offset", index_pointer),
             ("window_pool", pointer),
-            ("n_cpml_regions", ctypes.c_int64),
-            ("cpml_region", index_pointer),
-            ("cpml_velocity_units", ctypes.c_int32),
-            ("cpml_pressure_units", ctypes.c_int32),
-            ("inverse_dx", real),
-            ("cpml_cv", real),
-            ("cpml_cp", real),
-            *((name, pointer) for name in _CPML_PROFILE_NAMES),
-            *((name, pointer) for name in _CPML_FIELD_NAMES),
         ]
 
     return ScalarState2D
 
 
-# The CPML arrays of the 2D scalar struct, in struct order. Profiles: (kappa, b, a) at cell centres
-# then at faces, x before y. Fields: the per-region pools of the shell state.
-_CPML_PROFILE_NAMES = (
-    "kx_p", "bx_p", "ax_p", "ky_p", "by_p", "ay_p",
-    "kx_v", "bx_v", "ax_v", "ky_v", "by_v", "ay_v",
-)  # fmt: skip
-_CPML_FIELD_NAMES = ("vx", "psi_vx", "vy", "psi_vy", "psi_px", "psi_py")
-# Columns of one row of the region table; must match the CPML_* enum of the C file.
-_CPML_COLUMNS = 9
+def _two_levels(shape: tuple[int, ...], dtype: np.dtype) -> list[np.ndarray]:
+    """The two pressure levels of a pressure-only scheme, at rest, at different places in a page.
+
+    Large arrays all start at the beginning of a page. The processor first compares addresses by
+    their last bits, so writing a cell of one level then holds back the reading of the same cell of
+    the other: measured 2 to 4 times slower, for some grid sizes only. Half a kilobyte apart is
+    enough; 2 kB also keeps the neighbouring rows apart.
+    """
+    size = math.prod(shape)
+    page, shift = 16384 // dtype.itemsize, 2048 // dtype.itemsize
+    second = size + (shift - size) % page
+    both = np.zeros(second + size, dtype=dtype)
+    return [both[:size].reshape(shape), both[second:].reshape(shape)]
 
 
 def _solid_masks(rigid: np.ndarray) -> tuple[list[np.ndarray], np.ndarray]:
@@ -434,6 +415,42 @@ def _plain_range(kappa: np.ndarray, b: np.ndarray, a: np.ndarray) -> tuple[int, 
     """
     plain = np.flatnonzero((kappa == 1) & (a == 0))
     return (int(plain[0]), int(plain[-1]) + 1) if plain.size else (0, 0)
+
+
+def _shell_boxes(
+    shape: tuple[int, int, int], lined: list[tuple[bool, bool]], thickness: int
+) -> tuple[list[tuple[int, int]], np.ndarray, list[int]]:
+    """An absorbing shell cut into disjoint boxes, one per lined wall, as the kernels read it.
+
+    The x slabs take the whole y-z cross-section, the y slabs fill the x range between them, the z
+    slabs the x-y rectangle between both. Returns the range of cells inside the shell per axis, the
+    table of boxes (bounds, then the offsets of each box in the pools of cells and of x, y and z
+    faces), and the sizes of the pools, in the order of ``_CPML_FIELD_NAMES_3D``.
+    """
+    inner = [
+        (thickness if low else 0, n - thickness if high else n)
+        for n, (low, high) in zip(shape, lined, strict=True)
+    ]
+    rows = []
+    cells = x_faces = y_faces = z_faces = 0
+    for axis in range(3):
+        for side, is_lined in enumerate(lined[axis]):
+            if not is_lined:
+                continue
+            n = shape[axis]
+            bounds = [(0, size) for size in shape]
+            bounds[axis] = (0, thickness) if side == 0 else (n - thickness, n)
+            for earlier in range(axis):  # the axes whose slabs already took the edges
+                bounds[earlier] = inner[earlier]
+            (i0, i1), (j0, j1), (k0, k1) = bounds
+            rows.append((i0, i1, j0, j1, k0, k1, cells, x_faces, y_faces, z_faces))
+            ni, nj, nk = i1 - i0, j1 - j0, k1 - k0
+            cells += ni * nj * nk
+            x_faces += (ni + 1) * nj * nk
+            y_faces += ni * (nj + 1) * nk
+            z_faces += ni * nj * (nk + 1)
+    sizes = [x_faces, x_faces, y_faces, y_faces, z_faces, z_faces, cells, cells, cells]
+    return inner, np.array(rows, dtype=np.int64).reshape(-1), sizes
 
 
 class _MembraneHost:
@@ -833,13 +850,14 @@ class CAcousticFDTD2D:
         self._recordings: list[np.ndarray] = []
 
         # Rigid obstacles as 0/1 factors the C sweeps multiply by (see the reference scheme for the
-        # construction). When there is no mask the flag is off and the sweeps are skipped, so the
-        # single-element placeholders below only exist to keep the struct pointers valid.
+        # construction), in the span of each row that the solids touch. When there is no mask the
+        # flag is off, and the one-element placeholders only keep the struct pointers valid.
         self._has_rigid = rigid_cells is not None
         if rigid_cells is None:
             self._vx_open = np.ones(1, dtype=np.uint8)
             self._vy_open = np.ones(1, dtype=np.uint8)
             self._p_keep = np.ones(1, dtype=np.uint8)
+            self._solid_span = np.zeros(2, dtype=np.int32)
         else:
             rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
             if rigid.shape != grid.shape:
@@ -853,6 +871,7 @@ class CAcousticFDTD2D:
             self._vx_open = np.ascontiguousarray(vx_open.reshape(-1))
             self._vy_open = np.ascontiguousarray(vy_open.reshape(-1))
             self._p_keep = np.ascontiguousarray((~rigid).astype(np.uint8).reshape(-1))
+            self._solid_span = _solid_spans(rigid[:, None, :])
 
         # Prescribed (hard) sources, the counterpart of the reference scheme's prescribed sources.
         # (flat index, start, signal) for pressure, and (axis, flat index, start, signal) for
@@ -949,21 +968,31 @@ class CAcousticFDTD2D:
         array4 = (ctypes.c_double * 4) if self.dtype == np.float64 else (ctypes.c_float * 4)
 
         # Pack the prescribed sources into matrices the kernel reads row by row (kept alive as
-        # locals through the C call). pres_length is their common, zero-padded window length.
+        # locals through the C call). pres_length is the length of a row; each source has its
+        # own, or a short one would hold its node at 0 until the longest ends.
         pres_length = max(
             [0, *(sig.size for _, _, sig in self._pressure_sources)]
             + [sig.size for _, _, _, sig in self._velocity_sources]
         )
         pp_index = np.array([i for i, _, _ in self._pressure_sources], dtype=np.int64)
         pp_start = np.array([s for _, s, _ in self._pressure_sources], dtype=np.int64)
+        pp_length = np.array([sig.size for _, _, sig in self._pressure_sources], dtype=np.int64)
         pp_signal = np.zeros((len(self._pressure_sources), pres_length), dtype=self.dtype)
         for row, (_, _, sig) in enumerate(self._pressure_sources):
             pp_signal[row, : sig.size] = sig
-        pv_axis = np.array([a for a, _, _, _ in self._velocity_sources], dtype=np.int32)
-        pv_index = np.array([i for _, i, _, _ in self._velocity_sources], dtype=np.int64)
-        pv_start = np.array([s for _, _, s, _ in self._velocity_sources], dtype=np.int64)
-        pv_signal = np.zeros((len(self._velocity_sources), pres_length), dtype=self.dtype)
-        for row, (_, _, _, sig) in enumerate(self._velocity_sources):
+        # The kernel drives the faces of a row when it does that row. A stable sort: on one face the
+        # source added last still wins.
+        ny = self.grid.ny
+        row_of = [index // (ny + axis) for axis, index, _, _ in self._velocity_sources]
+        by_row = sorted(range(len(row_of)), key=row_of.__getitem__)
+        velocity_sources = [self._velocity_sources[k] for k in by_row]
+        pv_row = np.searchsorted(np.sort(row_of), np.arange(self.grid.nx + 1)).astype(np.int64)
+        pv_axis = np.array([a for a, _, _, _ in velocity_sources], dtype=np.int32)
+        pv_index = np.array([i for _, i, _, _ in velocity_sources], dtype=np.int64)
+        pv_start = np.array([s for _, _, s, _ in velocity_sources], dtype=np.int64)
+        pv_length = np.array([sig.size for _, _, _, sig in velocity_sources], dtype=np.int64)
+        pv_signal = np.zeros((len(velocity_sources), pres_length), dtype=self.dtype)
+        for row, (_, _, _, sig) in enumerate(velocity_sources):
             pv_signal[row, : sig.size] = sig
 
         state = self._state_type(
@@ -1001,16 +1030,20 @@ class CAcousticFDTD2D:
             vy_open=self._vy_open.ctypes.data_as(_MASK_POINTER),
             p_keep=self._p_keep.ctypes.data_as(_MASK_POINTER),
             has_rigid=int(self._has_rigid),
+            solid_span=self._solid_span.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             n_pres_pressure=len(self._pressure_sources),
             n_pres_velocity=len(self._velocity_sources),
             pres_length=pres_length,
             pp_index=self._indices(pp_index),
             pp_start=self._indices(pp_start),
+            pp_length=self._indices(pp_length),
             pp_signal=self._pointer(pp_signal),
             pv_axis=pv_axis.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             pv_index=self._indices(pv_index),
             pv_start=self._indices(pv_start),
+            pv_length=self._indices(pv_length),
             pv_signal=self._pointer(pv_signal),
+            pv_row=self._indices(pv_row),
         )
 
         self._library.acfdtd2d_run(ctypes.byref(state), ctypes.c_int64(self.step_index))
@@ -1105,10 +1138,7 @@ class CScalarFDTD(_MembraneHost):
         if ctypes.sizeof(self._state_type) != self._library.acfdtd_scalar_struct_size():
             raise RuntimeError("the ctypes mirror of acfdtd_scalar no longer matches the C one")
 
-        self._buffers = [
-            np.zeros(grid.shape, dtype=self.dtype),
-            np.zeros(grid.shape, dtype=self.dtype),
-        ]
+        self._buffers = _two_levels(grid.shape, self.dtype)
         #: Which buffer holds the newest level. The C loop swaps its own pointers once per
         #: step, so after an odd number of steps the roles have changed places.
         self._newest = 0
@@ -1281,44 +1311,14 @@ class CScalarFDTD(_MembraneHost):
 
         # Per axis, the range of cells left once that axis' lined slabs are taken off.
         lined = [boundary.has_axis(axis) for axis in range(3)]
-        inner = [
-            (thickness if low else 0, n - thickness if high else n)
-            for n, (low, high) in zip(shape, lined, strict=True)
-        ]
-        self._inner = inner
+        self._inner, self._cpml_region, sizes = _shell_boxes(shape, lined, thickness)
         self._z_plain = (
             _plain_range(*self._cpml_profiles[6:9]),
             _plain_range(*self._cpml_profiles[15:18]),
         )
-        boxes = []
-        for axis in range(3):
-            for side, is_lined in enumerate(lined[axis]):
-                if not is_lined:
-                    continue
-                n = shape[axis]
-                bounds = [(0, size) for size in shape]
-                bounds[axis] = (0, thickness) if side == 0 else (n - thickness, n)
-                for earlier in range(axis):  # the axes whose slabs already took the edges
-                    bounds[earlier] = inner[earlier]
-                boxes.append(bounds)
-
-        # One row per box: bounds, pool offsets (cells, x, y, z faces).
-        rows = []
-        cells = x_faces = y_faces = z_faces = 0
-        for (i0, i1), (j0, j1), (k0, k1) in boxes:
-            rows.append((i0, i1, j0, j1, k0, k1, cells, x_faces, y_faces, z_faces))
-            ni, nj, nk = i1 - i0, j1 - j0, k1 - k0
-            cells += ni * nj * nk
-            x_faces += (ni + 1) * nj * nk
-            y_faces += ni * (nj + 1) * nk
-            z_faces += ni * nj * (nk + 1)
-        self._cpml_region = np.array(rows, dtype=np.int64).reshape(-1)
         # vx, psi_vx, vy, psi_vy, vz, psi_vz, psi_px, psi_py, psi_pz: the state that persists
         # across run calls. ``faces=()`` leaves them empty, a valid (empty) shell as there.
-        self._cpml_fields = [
-            np.zeros(size, dtype=self.dtype)
-            for size in (x_faces, x_faces, y_faces, y_faces, z_faces, z_faces, cells, cells, cells)
-        ]
+        self._cpml_fields = [np.zeros(size, dtype=self.dtype) for size in sizes]
 
         # As in the reference, the impedance-wall correction applies to interior wall cells only.
         keep = ~self._in_shell(self._wall_index)
@@ -1562,9 +1562,9 @@ class CScalarFDTD(_MembraneHost):
 class CScalarFDTD2D:
     """The pressure-only 2D scheme with its time loop compiled (``ac_fdtd.scalar2d`` in C).
 
-    Two cell arrays instead of three, one sweep instead of two: the fast, low-memory path for a
-    closed 2D room. It is the same scheme as :class:`~ac_fdtd.scheme2d.AcousticFDTD2D`, not an
-    approximation — bit-identical to :class:`~ac_fdtd.scalar2d.ScalarFDTD2D` — with rigid and
+    Two cell arrays instead of three: the fast, low-memory path in 2D. It is the same scheme as
+    :class:`~ac_fdtd.scheme2d.AcousticFDTD2D`, not an approximation — bit-identical to
+    :class:`~ac_fdtd.scalar2d.ScalarFDTD2D` — with rigid and
     locally-reacting walls, rigid obstacles, absorbing obstacles (``obstacle_admittance``: the
     normalised admittance of each solid cell, folded into the wall table so it combines with the
     walls, the rigid cells and the CPML shell), soft volume sources, prescribed pressure and
@@ -1618,36 +1618,31 @@ class CScalarFDTD2D:
         self._pres_coef = medium.density * medium.sound_speed**2 * self.dt / grid.dx
         self._vel_coef = self.dt / (medium.density * grid.dx)
 
-        self._buffers = [
-            np.zeros(grid.shape, dtype=self.dtype),
-            np.zeros(grid.shape, dtype=self.dtype),
-        ]
+        self._buffers = _two_levels(grid.shape, self.dtype)
         self._newest = 0
 
         indices, coefficient = wall_update_coefficients_2d(grid, medium, self.dt, self.walls)
         self._wall_index = np.ascontiguousarray(indices, dtype=np.int64)
         self._wall_a = coefficient.astype(self.dtype)
 
-        self._has_rigid = rigid_cells is not None
+        # The kernel takes the plane as a slab one cell thick, its y being the slab's z: the masks
+        # and the spans are those of the 3D class.
         self._rigid: np.ndarray | None = None
-        if rigid_cells is None:
-            self._x_open = np.ones(1, dtype=np.uint8)
-            self._y_open = np.ones(1, dtype=np.uint8)
-            self._p_keep = np.ones(1, dtype=np.uint8)
-        else:
+        self._has_rigid = False
+        self._open = [np.ones(1, dtype=np.uint8)] * 3
+        self._p_keep = np.ones(1, dtype=np.uint8)
+        self._solid_span = np.zeros(2, dtype=np.int32)
+        if rigid_cells is not None:
             rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
             if rigid.shape != grid.shape:
                 raise ValueError(
                     f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
                 )
             self._rigid = rigid
-            self._x_open = np.ascontiguousarray(
-                (~(rigid[:-1, :] | rigid[1:, :])).astype(np.uint8).reshape(-1)
-            )
-            self._y_open = np.ascontiguousarray(
-                (~(rigid[:, :-1] | rigid[:, 1:])).astype(np.uint8).reshape(-1)
-            )
-            self._p_keep = np.ascontiguousarray((~rigid).astype(np.uint8).reshape(-1))
+            self._has_rigid = bool(rigid.any())
+            if self._has_rigid:
+                self._open, self._p_keep = _solid_masks(rigid[:, None, :])
+                self._solid_span = _solid_spans(rigid[:, None, :])
 
         if obstacle_admittance is not None:
             if rigid_cells is None:
@@ -1656,9 +1651,10 @@ class CScalarFDTD2D:
                 )
             self._merge_obstacle_admittance(obstacle_admittance)
 
-        self._shell: np.ndarray | None = None
+        # Without a shell, all the cells are inside it.
+        self._inner = [(0, grid.nx), (0, 1), (0, grid.ny)]
+        self._z_plain = ((0, 0), (0, 0))
         self._cpml_region = np.zeros(0, dtype=np.int64)
-        self._cpml_units = (0, 0)
         self._cpml_constants = (0.0, 0.0, 0.0)
         self._cpml_profiles: list[np.ndarray] = []
         self._cpml_fields: list[np.ndarray] = []
@@ -1781,7 +1777,7 @@ class CScalarFDTD2D:
         elif kind == "velocity":
             if axis not in (0, 1):
                 raise ValueError(f"velocity source needs axis in (0, 1), got {axis!r}")
-            if self._shell is not None:
+            if self.absorbing_boundary is not None:
                 below = list(cell)
                 below[axis] -= 1
                 if self._in_shell(cell) or (cell[axis] > 0 and self._in_shell(tuple(below))):
@@ -1834,14 +1830,12 @@ class CScalarFDTD2D:
         return index
 
     def _setup_cpml(self, boundary: AbsorbingBoundary2D) -> None:
-        """The shell of ``ScalarFDTD2D._setup_cpml``, cut into one slab per lined wall.
+        """The shell of ``ScalarFDTD2D._setup_cpml``, as that of a slab one cell thick.
 
         The reference keeps the shell state on full-grid arrays and masks its updates; here each
-        lined wall gets a rectangle of the shell (the x slabs run the full height and take the
-        corners, the y slabs fill between them), so the rectangles are disjoint and cover exactly
-        the shell. Each stores its cells and every face bordering them; the C file explains why a
-        face shared by two slabs is stored twice. Profiles and constants are cast as the reference
-        casts them, so the kernel multiplies the same rounded numbers.
+        lined wall gets a box of the shell with its own cells and faces (:func:`_shell_boxes`).
+        Profiles and constants are cast as the reference casts them, so the kernel multiplies the
+        same rounded numbers.
         """
         grid = self.grid
         nx, ny = grid.shape
@@ -1852,10 +1846,12 @@ class CScalarFDTD2D:
             )
 
         profiles = cpml_axis_profiles(grid, self.medium, self.dt, boundary)
+        none = [np.array([value, value]) for value in (1.0, 1.0, 0.0)]  # kappa, b, a of no layer
         self._cpml_profiles = [
             np.ascontiguousarray(c, dtype=self.dtype)
-            for key in (("p", 0), ("p", 1), ("v", 0), ("v", 1))
-            for c in profiles[key]
+            for kind in ("p", "v")
+            for axis_profiles in (profiles[(kind, 0)], none, profiles[(kind, 1)])
+            for c in axis_profiles
         ]
         cast = self.dtype.type
         self._cpml_constants = (
@@ -1864,56 +1860,26 @@ class CScalarFDTD2D:
             cast(self.medium.density * self.medium.sound_speed**2 * self.dt),
         )
 
-        low_x, high_x = boundary.has_axis(0)
-        low_y, high_y = boundary.has_axis(1)
-        x_start = thickness if low_x else 0
-        x_end = nx - thickness if high_x else nx
-        rectangles = []
-        if low_x:
-            rectangles.append((0, thickness, 0, ny))
-        if high_x:
-            rectangles.append((nx - thickness, nx, 0, ny))
-        if low_y:
-            rectangles.append((x_start, x_end, 0, thickness))
-        if high_y:
-            rectangles.append((x_start, x_end, ny - thickness, ny))
-
-        # One row per region: bounds, pool offsets (cells, x faces, y faces), first units.
-        rows = []
-        cells = x_faces = y_faces = velocity_units = pressure_units = 0
-        shell = []
-        for i0, i1, j0, j1 in rectangles:
-            rows.append((i0, i1, j0, j1, cells, x_faces, y_faces, velocity_units, pressure_units))
-            ni, nj = i1 - i0, j1 - j0
-            cells += ni * nj
-            x_faces += (ni + 1) * nj
-            y_faces += ni * (nj + 1)
-            velocity_units += ni + 1
-            pressure_units += ni
-            shell.append((np.arange(i0, i1)[:, None] * ny + np.arange(j0, j1)[None, :]).ravel())
-        self._cpml_region = np.array(rows, dtype=np.int64).reshape(-1)
-        self._cpml_units = (velocity_units, pressure_units)
-        # vx, psi_vx, vy, psi_vy, psi_px, psi_py: the state that persists across run calls.
-        self._cpml_fields = [
-            np.zeros(size, dtype=self.dtype)
-            for size in (x_faces, x_faces, y_faces, y_faces, cells, cells)
-        ]
-
-        # The shell's flat cell indices, sorted: a grid-sized mask is what this class avoids.
-        # ``faces=()`` is a valid (empty) shell, as in the reference.
-        self._shell = np.sort(np.concatenate(shell)) if shell else np.zeros(0, dtype=np.int64)
+        lined = [boundary.has_axis(0), (False, False), boundary.has_axis(1)]
+        self._inner, self._cpml_region, sizes = _shell_boxes((nx, 1, ny), lined, thickness)
+        self._z_plain = (
+            _plain_range(*self._cpml_profiles[6:9]),
+            _plain_range(*self._cpml_profiles[15:18]),
+        )
+        # The state of the shell, which persists across run calls.
+        self._cpml_fields = [np.zeros(size, dtype=self.dtype) for size in sizes]
 
         # As in the reference: an impedance wall correction only applies to interior wall cells,
         # and the driven-face wall coefficients are then read from the filtered table too.
-        if self._wall_index.size:
-            keep = ~np.isin(self._wall_index, self._shell)
-            self._wall_index = np.ascontiguousarray(self._wall_index[keep])
-            self._wall_a = self._wall_a[keep]
+        i, j = np.divmod(self._wall_index, ny)
+        (i0, i1), _, (j0, j1) = self._inner
+        keep = (i >= i0) & (i < i1) & (j >= j0) & (j < j1)
+        self._wall_index = np.ascontiguousarray(self._wall_index[keep])
+        self._wall_a = self._wall_a[keep]
 
     def _in_shell(self, cell: tuple[int, int]) -> bool:
-        flat = cell[0] * self.grid.ny + cell[1]
-        index = int(np.searchsorted(self._shell, flat))
-        return index < self._shell.size and int(self._shell[index]) == flat
+        (i0, i1), _, (j0, j1) = self._inner
+        return not (i0 <= cell[0] < i1 and j0 <= cell[1] < j1)
 
     def _wall_coefficient(self, flat: int) -> float:
         hits = np.flatnonzero(self._wall_index == flat)
@@ -1936,23 +1902,19 @@ class CScalarFDTD2D:
             return
         real = ctypes.c_double if self.dtype == np.float64 else ctypes.c_float
 
-        if self._sources:
-            length = max(len(signal) for _, signal in self._sources)
-            source_index = np.array(
-                [index[0] * self.grid.ny + index[1] for index, _ in self._sources], dtype=np.int64
-            )
-            source_signal = np.zeros((len(self._sources), length), dtype=self.dtype)
-            for row, (_, signal) in enumerate(self._sources):
-                source_signal[row, : len(signal)] = signal
-        else:
-            length = 0
-            source_index = np.zeros(0, dtype=np.int64)
-            source_signal = np.zeros((0, 0), dtype=self.dtype)
+        # The signals one after another; the kernel indexes them by the global step. One spare
+        # element, so the pool has an address even when every signal is empty.
+        source_index = np.array(
+            [index[0] * self.grid.ny + index[1] for index, _ in self._sources], dtype=np.int64
+        )
+        source_length = np.array([signal.size for _, signal in self._sources], dtype=np.int64)
+        source_offset = np.cumsum(source_length) - source_length
+        source_pool = np.concatenate(
+            [signal for _, signal in self._sources] + [np.zeros(1, self.dtype)]
+        )
 
         receiver_index = np.array([flat for _, flat in self._receivers], dtype=np.int64)
         recording = np.zeros((len(self._receivers), n_steps), dtype=self.dtype)
-
-        source_signal = np.ascontiguousarray(source_signal)
 
         # Prescribed windows, flattened: their samples are concatenated into one pool, and each
         # window records where its own run starts in that pool.
@@ -1979,31 +1941,55 @@ class CScalarFDTD2D:
         face_drive = np.zeros(n_faces, dtype=self.dtype)
         face_driven = np.zeros(n_faces, dtype=np.int32)
 
-        state = self._state_type(
+        real_pointer = ctypes.POINTER(real)
+        index_pointer = ctypes.POINTER(ctypes.c_int64)
+        wave = _scalar_structure(self.dtype)(
             nx=self.grid.nx,
-            ny=self.grid.ny,
-            n_wall=self._wall_index.size,
-            n_sources=len(self._sources),
-            n_receivers=len(self._receivers),
+            ny=1,
+            nz=self.grid.ny,
             n_steps=n_steps,
-            source_length=length,
-            lambda_squared=self.dtype.type(self._lambda_squared),
-            src_coef=self.dtype.type(self._src_coef),
-            vel_coef=self.dtype.type(self._vel_coef),
-            pres_coef=self.dtype.type(self._pres_coef),
-            current=self.p.ctypes.data_as(ctypes.POINTER(real)),
-            previous=self.previous.ctypes.data_as(ctypes.POINTER(real)),
-            x_open=self._x_open.ctypes.data_as(_MASK_POINTER),
-            y_open=self._y_open.ctypes.data_as(_MASK_POINTER),
+            lambda_squared=self._lambda_squared,
+            current=self.p.ctypes.data_as(real_pointer),
+            previous=self.previous.ctypes.data_as(real_pointer),
+            n_wall=self._wall_index.size,
+            wall_index=self._wall_index.ctypes.data_as(index_pointer),
+            wall_a=self._wall_a.ctypes.data_as(real_pointer),
+            wall_scratch=self._wall_scratch.ctypes.data_as(real_pointer),
+            step_offset=self.step_index,
+            src_coef=self._src_coef,
+            n_sources=len(self._sources),
+            source_index=source_index.ctypes.data_as(index_pointer),
+            source_offset=source_offset.ctypes.data_as(index_pointer),
+            source_length=source_length.ctypes.data_as(index_pointer),
+            source_pool=source_pool.ctypes.data_as(real_pointer),
+            n_receivers=len(self._receivers),
+            receiver_index=receiver_index.ctypes.data_as(index_pointer),
+            recording=recording.ctypes.data_as(real_pointer),
+            x_open=self._open[0].ctypes.data_as(_MASK_POINTER),
+            y_open=self._open[1].ctypes.data_as(_MASK_POINTER),
+            z_open=self._open[2].ctypes.data_as(_MASK_POINTER),
             p_keep=self._p_keep.ctypes.data_as(_MASK_POINTER),
             has_rigid=int(self._has_rigid),
-            wall_index=self._wall_index.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-            wall_a=self._wall_a.ctypes.data_as(ctypes.POINTER(real)),
-            wall_scratch=self._wall_scratch.ctypes.data_as(ctypes.POINTER(real)),
-            source_index=source_index.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-            source_signal=source_signal.ctypes.data_as(ctypes.POINTER(real)),
-            receiver_index=receiver_index.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-            recording=recording.ctypes.data_as(ctypes.POINTER(real)),
+            solid_span=self._solid_span.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            n_cpml_regions=self._cpml_region.size // _CPML_COLUMNS_3D,
+            cpml_region=self._cpml_region.ctypes.data_as(index_pointer),
+            inner=tuple(bound for bounds in self._inner for bound in bounds),
+            z_plain_p=self._z_plain[0],
+            z_plain_v=self._z_plain[1],
+            inverse_dx=self._cpml_constants[0],
+            cpml_cv=self._cpml_constants[1],
+            cpml_cp=self._cpml_constants[2],
+        )
+        # The shell arrays, set by name; left NULL without a shell (n_cpml_regions is then 0). The
+        # field pools are written in place, so the shell state carries into the next run.
+        for name, array in zip(_CPML_PROFILE_NAMES_3D, self._cpml_profiles, strict=False):
+            setattr(wave, name, array.ctypes.data_as(real_pointer))
+        for name, array in zip(_CPML_FIELD_NAMES_3D, self._cpml_fields, strict=False):
+            setattr(wave, name, array.ctypes.data_as(real_pointer))
+        state = self._state_type(
+            wave=wave,
+            vel_coef=self._vel_coef,
+            pres_coef=self._pres_coef,
             n_faces=n_faces,
             face_cell=face_cell.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
             face_lower=face_lower.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
@@ -2020,21 +2006,8 @@ class CScalarFDTD2D:
             window_length=window_length.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
             window_offset=window_offset.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
             window_pool=window_pool.ctypes.data_as(ctypes.POINTER(real)),
-            n_cpml_regions=self._cpml_region.size // _CPML_COLUMNS,
-            cpml_region=self._cpml_region.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-            cpml_velocity_units=self._cpml_units[0],
-            cpml_pressure_units=self._cpml_units[1],
-            inverse_dx=self._cpml_constants[0],
-            cpml_cv=self._cpml_constants[1],
-            cpml_cp=self._cpml_constants[2],
         )
-        # The shell arrays, set by name; left NULL without a shell (n_cpml_regions is then 0). The
-        # field pools are written in place, so the shell state carries into the next run.
-        for name, array in zip(_CPML_PROFILE_NAMES, self._cpml_profiles, strict=False):
-            setattr(state, name, array.ctypes.data_as(ctypes.POINTER(real)))
-        for name, array in zip(_CPML_FIELD_NAMES, self._cpml_fields, strict=False):
-            setattr(state, name, array.ctypes.data_as(ctypes.POINTER(real)))
-        self._library.acfdtd2d_scalar_run(ctypes.byref(state), ctypes.c_int64(self.step_index))
+        self._library.acfdtd2d_scalar_run(ctypes.byref(state))
         self._face_value = face_value
         self.step_index += n_steps
         self._newest ^= n_steps & 1

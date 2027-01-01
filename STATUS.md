@@ -4,7 +4,7 @@ The stable state file: where the project is, what is known to work, what is not 
 and what to do next. [`PROGRESS.md`](PROGRESS.md) is the append-only log of what was measured
 and when; this file is the current picture and gets rewritten.
 
-**Last updated:** after the cone and dome membranes. 873 tests pass, 18 are skipped, `ruff` clean.
+**Last updated:** after the faster 2D kernels. 996 tests pass, 18 are skipped, `ruff` clean.
 
 ---
 
@@ -25,7 +25,7 @@ and when; this file is the current picture and gets rewritten.
 | Analysis | Schroeder decay, TR20/TR30, EDT, C50, octave bands, Sabine/Eyring, Schroeder frequency |
 | Export | Polyphase resampling and 32-bit float wav |
 | Backends | NumPy (fp64), PyTorch (CPU/MPS/CUDA, fp32/fp64), C (pthreads, fp32/fp64); 2D has NumPy + a C kernel (`CAcousticFDTD2D`), no Torch yet |
-| Variant | Pressure-only ("scalar", three-level) scheme: NumPy references **`ScalarFDTD2D`** / **`ScalarFDTD`** (3D) and a compiled **`CScalarFDTD2D`** — rigid + locally-reacting walls + rigid obstacles + volume sources + pressure & (reconstructed) velocity receivers, **bit-identical** to the p–v schemes, in **two cell arrays not 1+d** (measured −51% RAM in 3D, −33% in 2D). The 2D C kernel runs 1.8–2.5× the p–v C kernel; the 3D C kernel is the remaining step |
+| Variant | Pressure-only ("scalar", three-level) scheme: NumPy references **`ScalarFDTD2D`** / **`ScalarFDTD`** (3D) and a compiled **`CScalarFDTD2D`** — rigid + locally-reacting walls + rigid obstacles + volume sources + pressure & (reconstructed) velocity receivers, **bit-identical** to the p–v schemes, in **two cell arrays not 1+d** (measured −51% RAM in 3D, −33% in 2D). The C kernels are `CScalarFDTD2D` and `CScalarFDTD` |
 | Open boundary | Both scalar schemes take a **CFS-CPML** (`AbsorbingBoundary` / `AbsorbingBoundary2D`) on any subset of walls: a true PML, measured −45 dB+ absorbing a pulse into the corners (all angles), far past the sponge layer and the locally-reacting wall (which saturates near −13 dB obliquely). Velocity + the memory fields live only in the boundary shell, so a closed room is still two arrays. A shallow tuned skin (`partial_skin`) is the same mechanism as an angle-robust partial absorber. Solid cells inside the shell are rigid, so a baffle can cross it (an `obstacle_admittance` does not act there) |
 
 ## What is deliberately not there
@@ -92,6 +92,10 @@ runtime aborts the process.
 on GitHub Actions and only run locally. Anything touching either backend wants
 `uv sync --extra torch && uv run pytest` before pushing.
 
+**Threads.** One pool for all the kernels. A thread without work looks for some for a few tens of
+microseconds before it sleeps: waking one costs more than a step of a small grid. On a machine busy with
+other work, too many threads are slower than a few: `set_threads` sets the most a run may take.
+
 **Benchmarks.** Roughly 10 % run-to-run variance. Quote one run rather than mixing them, and
 re-run `scripts/backend_benchmark.py` rather than editing a number in a table.
 
@@ -108,8 +112,10 @@ layer, air relaxation, soft and prescribed (hard) sources, pressure receivers, a
 identity — tested the same way (energy to round-off, a single mode staying sinusoidal, second-order
 dispersion). It is the plane mode for the front end. A **compiled C kernel** (`CAcousticFDTD2D`, pthreads,
 fp32/fp64, in the same `acfdtd.c`/`c_backend.py` as the 3D one) now matches the reference to
-round-off — parity-tested across rigid / absorbing walls / matched layer / air — so 2D runs fast at
-scale as well (`scripts/backend_benchmark_2d.py`: ~6 GCU/s fp32 on the M2 Ultra). Remaining 2D
+round-off — parity-tested across rigid / absorbing walls / matched layer / air. Both 2D kernels do a step
+in one sweep over the rows (`run_rows`), on as many threads as the plane deserves (`team_for`), and the
+pressure-only one is the 3D kernel on a slab one cell thick (`scripts/backend_benchmark_2d.py`: 10 to
+18 GCU/s fp32 on a busy M2 Ultra). Remaining 2D
 follow-ups: a **WASM build** (for the in-browser demo) and a **Torch/MPS** path (large planes). The
 2D C kernel now has **prescribed (hard) sources** too — `CAcousticFDTD2D.add_prescribed_source`,
 pressure and velocity, parity-tested against the reference — so a driven piston / pressure source

@@ -29,7 +29,7 @@ COMPILED = {c_backend.CScalarFDTD, c_backend.CScalarFDTD2D, c_backend.CAcousticF
         (AcousticFDTD2D, Grid2D(0.05, 9, 8), ["_vx_open", "_vy_open"]),
         (ScalarFDTD2D, Grid2D(0.05, 9, 8), ["_x_open", "_y_open"]),
         (c_backend.CAcousticFDTD2D, Grid2D(0.05, 9, 8), ["_vx_open", "_vy_open", "_p_keep"]),
-        (c_backend.CScalarFDTD2D, Grid2D(0.05, 9, 8), ["_x_open", "_y_open", "_p_keep"]),
+        (c_backend.CScalarFDTD2D, Grid2D(0.05, 9, 8), ["_p_keep"]),
     ],
     ids=lambda value: getattr(value, "__name__", ""),
 )

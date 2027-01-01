@@ -20,7 +20,7 @@
  * process aborts with "found libomp.dylib already initialized", and the documented workaround
  * is a flag that admits it "may silently produce incorrect results". Since both backends are
  * loaded together in the test suite and in any honest benchmark, that is not a tradeoff worth
- * making. A small persistent pthread pool is about sixty lines, has no external dependency at
+ * making. A small persistent pthread pool is short, has no external dependency at
  * all -- no libomp to install before the library will build -- and cannot conflict with
  * anyone.
  *
@@ -41,6 +41,7 @@
 #endif
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <unistd.h>
@@ -334,7 +335,7 @@ typedef struct {
     const REAL *membrane_value;
 
     /* The CFS-CPML shell, as ac_fdtd.scalar.ScalarFDTD._apply_cpml computes it; n_cpml_regions is
-     * 0 without one. The 2D kernel's layout (acfdtd2d_scalar) with one more axis: the shell is
+     * 0 without one. The shell is
      * cut into disjoint boxes, one per lined wall (the x slabs take the full y-z cross-section, the
      * y slabs fill between the x slabs, the z slabs between both), and each box stores its own
      * cells and every face bordering them, C-ordered over the box with z contiguous: psi_px,
@@ -574,12 +575,18 @@ static void zero_rigid_pressure(const acfdtd_scalar *s, int32_t i_start, int32_t
     }
 }
 
-/* The first entry of the wall table at or after a cell. The table is in increasing order. */
-static int64_t first_wall_from(const acfdtd_scalar *s, int64_t cell) {
-    int64_t low = 0, high = s->n_wall;
+/* The same for some cells only: those written after the solids were zeroed. */
+static void zero_if_solid(REAL *p, const uint8_t *keep, const int64_t *cells, int64_t n) {
+    for (int64_t c = 0; c < n; c++)
+        if (keep[cells[c]] == 0) p[cells[c]] = 0;
+}
+
+/* The first entry of a wall table at or after a cell. The table is in increasing order. */
+static int64_t first_entry_from(const int64_t *wall_index, int64_t n_wall, int64_t cell) {
+    int64_t low = 0, high = n_wall;
     while (low < high) {
         const int64_t middle = low + (high - low) / 2;
-        if (s->wall_index[middle] < cell)
+        if (wall_index[middle] < cell)
             low = middle + 1;
         else
             high = middle;
@@ -613,7 +620,7 @@ static void wave_plane_exact(const acfdtd_scalar *s, int32_t i) {
     const int32_t ny = s->ny, nz = s->nz;
     const int32_t k_start = s->inner[4], k_end = s->inner[5];
     const int64_t stride_x = (int64_t)ny * nz;
-    const int64_t first_wall = first_wall_from(s, i * stride_x);
+    const int64_t first_wall = first_entry_from(s->wall_index, s->n_wall, i * stride_x);
     int64_t wall = first_wall;
     for (; wall < s->n_wall && s->wall_index[wall] < (i + 1) * stride_x; wall++)
         s->wall_scratch[wall] = s->previous[s->wall_index[wall]];
@@ -896,18 +903,41 @@ static void open_planes(const acfdtd_scalar *s, int32_t start, int32_t end) {
  * over, so adding a kernel does not mean adding a thread pool or a case to a switch. */
 typedef void (*sweep_function)(const void *state, int32_t i_start, int32_t i_end);
 
+/* A thread that has nothing to do looks for work this many times before it sleeps (some tens of
+ * microseconds). Waking a sleeping thread costs more than a whole step of a small grid, and the next
+ * sweep is nearly always asked for within a few microseconds. Past that it sleeps, so an idle pool
+ * costs nothing and a busy machine gets its processors back. */
+#define SPINS 2000
+
+static inline void spin_pause(void) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("isb");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause");
+#endif
+}
+
+/* What the calling thread and one helper share. A helper reads the sweep below only once its own
+ * ticket has moved, and the sweep is not touched again before all those called have finished: so a
+ * sweep can call some of the helpers only, and the others need not know. */
+typedef struct {
+    _Alignas(128) atomic_uint ticket; /* counts the sweeps this helper was called for */
+    atomic_int asleep;
+    pthread_cond_t called;
+} helper;
+
 static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t work_ready = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t work_done = PTHREAD_COND_INITIALIZER;
 static pthread_t workers[MAX_THREADS];
+static helper helpers[MAX_THREADS];
 
-static int n_threads = 0;   /* workers including the calling thread */
-static int outstanding = 0; /* helper threads still working on this sweep */
-static uint64_t generation = 0;
-static int stopping = 0;
+static int n_threads = 0;      /* workers including the calling thread */
+static atomic_int outstanding; /* helper threads still working on this sweep */
+static atomic_int caller_asleep;
 static const void *shared_state = NULL;
-static sweep_function shared_sweep = NULL;
+static sweep_function shared_sweep = NULL; /* NULL: the helper ends */
 static int32_t shared_extent = 0;
+static int shared_team = 1; /* threads on this sweep, the calling one included */
 
 static void velocity_sweep(const void *state, int32_t start, int32_t end) {
     update_velocity((const acfdtd *)state, start, end);
@@ -958,66 +988,79 @@ static void open_borders_sweep(const void *state, int32_t start, int32_t end) {
  * memory. Dynamic block-stealing was tried here and measured no better: the kernel saturates
  * the memory system somewhere around eight threads, so what limits a sweep is bandwidth rather
  * than one thread finishing late. The simpler split stays. */
-static void run_chunk(const void *state, sweep_function sweep, int32_t extent, int index) {
-    const int32_t start = (int32_t)((int64_t)extent * index / n_threads);
-    const int32_t end = (int32_t)((int64_t)extent * (index + 1) / n_threads);
+static void run_chunk(const void *state, sweep_function sweep, int32_t extent, int index, int team) {
+    const int32_t start = (int32_t)((int64_t)extent * index / team);
+    const int32_t end = (int32_t)((int64_t)extent * (index + 1) / team);
     if (start < end) sweep(state, start, end);
+}
+
+/* Both waits below follow one rule, which is what makes them safe: the side that waits says it is
+ * asleep and then looks once more, the side that wakes changes the value and then looks whether the
+ * other sleeps. These are sequentially consistent, so at least one of them sees the other. */
+static void wait_for_ticket(helper *self, unsigned seen) {
+    for (int spin = 0; spin < SPINS; spin++) {
+        if (atomic_load_explicit(&self->ticket, memory_order_acquire) != seen) return;
+        spin_pause();
+    }
+    pthread_mutex_lock(&pool_lock);
+    atomic_store(&self->asleep, 1);
+    while (atomic_load(&self->ticket) == seen) pthread_cond_wait(&self->called, &pool_lock);
+    atomic_store(&self->asleep, 0);
+    pthread_mutex_unlock(&pool_lock);
+}
+
+static void wait_for_helpers(void) {
+    for (int spin = 0; spin < SPINS; spin++) {
+        if (atomic_load_explicit(&outstanding, memory_order_acquire) == 0) return;
+        spin_pause();
+    }
+    pthread_mutex_lock(&pool_lock);
+    atomic_store(&caller_asleep, 1);
+    while (atomic_load(&outstanding) > 0) pthread_cond_wait(&work_done, &pool_lock);
+    atomic_store(&caller_asleep, 0);
+    pthread_mutex_unlock(&pool_lock);
+}
+
+static void call_helper(helper *other) {
+    atomic_fetch_add(&other->ticket, 1);
+    if (atomic_load(&other->asleep)) {
+        pthread_mutex_lock(&pool_lock);
+        pthread_cond_signal(&other->called);
+        pthread_mutex_unlock(&pool_lock);
+    }
 }
 
 static void *worker_main(void *argument) {
     const int index = (int)(intptr_t)argument;
+    helper *self = &helpers[index];
 
-    /* Starts at zero, and `generation` is reset to zero whenever the pool is rebuilt. Both
-     * halves of that matter, and each one alone is a bug:
-     *
-     * Without the reset, a rebuilt pool's workers inherit a counter that already looks like
-     * pending work, and each runs a chunk immediately against the *previous* run's state
-     * pointer -- freed memory by then, and a bus error some distance from the cause.
-     *
-     * Reading the current generation here instead would fix that and introduce something
-     * worse: a worker that finishes starting up after a sweep has been dispatched would decide
-     * it had already done that sweep, never decrement the counter, and leave the dispatching
-     * thread waiting for it forever. */
-    uint64_t seen = 0;
+    /* Starts at zero, and the ticket is reset to zero before the thread is made. Reading the current
+     * ticket here instead would lose a sweep asked for while the thread was starting up, and the
+     * calling thread would wait for it forever. */
+    unsigned seen = 0;
 
     for (;;) {
-        pthread_mutex_lock(&pool_lock);
-        while (generation == seen && !stopping) pthread_cond_wait(&work_ready, &pool_lock);
-        if (stopping) {
+        wait_for_ticket(self, seen);
+        seen++; /* one sweep at a time: the next waits for this one */
+        if (shared_sweep == NULL) return NULL;
+        run_chunk(shared_state, shared_sweep, shared_extent, index, shared_team);
+
+        if (atomic_fetch_sub(&outstanding, 1) == 1 && atomic_load(&caller_asleep)) {
+            pthread_mutex_lock(&pool_lock);
+            pthread_cond_signal(&work_done);
             pthread_mutex_unlock(&pool_lock);
-            return NULL;
         }
-        seen = generation;
-        const void *state = shared_state;
-        const sweep_function sweep = shared_sweep;
-        const int32_t extent = shared_extent;
-        pthread_mutex_unlock(&pool_lock);
-
-        run_chunk(state, sweep, extent, index);
-
-        pthread_mutex_lock(&pool_lock);
-        if (--outstanding == 0) pthread_cond_signal(&work_done);
-        pthread_mutex_unlock(&pool_lock);
     }
 }
 
 static void stop_pool(void) {
-    if (n_threads <= 1) {
-        n_threads = 0;
-        return;
-    }
-    pthread_mutex_lock(&pool_lock);
-    stopping = 1;
-    pthread_cond_broadcast(&work_ready);
-    pthread_mutex_unlock(&pool_lock);
-    for (int index = 1; index < n_threads; index++) pthread_join(workers[index], NULL);
-
-    pthread_mutex_lock(&pool_lock);
-    stopping = 0;
-    outstanding = 0;
-    generation = 0;
+    shared_sweep = NULL;
     shared_state = NULL;
-    pthread_mutex_unlock(&pool_lock);
+    for (int index = 1; index < n_threads; index++) call_helper(&helpers[index]);
+    for (int index = 1; index < n_threads; index++) {
+        pthread_join(workers[index], NULL);
+        pthread_cond_destroy(&helpers[index].called);
+    }
     n_threads = 0;
 }
 
@@ -1047,8 +1090,12 @@ int acfdtd_set_threads(int requested) {
 
     stop_pool();
     n_threads = requested;
-    for (int index = 1; index < n_threads; index++)
+    for (int index = 1; index < n_threads; index++) {
+        atomic_store(&helpers[index].ticket, 0);
+        atomic_store(&helpers[index].asleep, 0);
+        pthread_cond_init(&helpers[index].called, NULL);
         pthread_create(&workers[index], NULL, worker_main, (void *)(intptr_t)index);
+    }
     return n_threads;
 }
 
@@ -1057,28 +1104,24 @@ int acfdtd_thread_count(void) {
     return n_threads;
 }
 
-/* The calling thread takes chunk 0 itself rather than waiting: one fewer context switch per
- * sweep, and it keeps the serial case free of any pool machinery at all. */
-static void dispatch(const void *state, sweep_function sweep, int32_t extent) {
-    if (n_threads <= 1) {
-        run_chunk(state, sweep, extent, 0);
-        return;
+/* Run a sweep over [0, extent) on `team` threads, at most n_threads. The calling thread takes chunk 0
+ * itself rather than waiting: one fewer context switch per sweep, and it keeps the serial case free of
+ * any pool machinery at all. */
+static void dispatch_team(const void *state, sweep_function sweep, int32_t extent, int team) {
+    if (team > 1) {
+        shared_state = state;
+        shared_sweep = sweep;
+        shared_extent = extent;
+        shared_team = team;
+        atomic_store(&outstanding, team - 1);
+        for (int index = 1; index < team; index++) call_helper(&helpers[index]);
     }
+    run_chunk(state, sweep, extent, 0, team);
+    if (team > 1) wait_for_helpers();
+}
 
-    pthread_mutex_lock(&pool_lock);
-    shared_state = state;
-    shared_sweep = sweep;
-    shared_extent = extent;
-    outstanding = n_threads - 1;
-    generation++;
-    pthread_cond_broadcast(&work_ready);
-    pthread_mutex_unlock(&pool_lock);
-
-    run_chunk(state, sweep, extent, 0);
-
-    pthread_mutex_lock(&pool_lock);
-    while (outstanding > 0) pthread_cond_wait(&work_done, &pool_lock);
-    pthread_mutex_unlock(&pool_lock);
+static void dispatch(const void *state, sweep_function sweep, int32_t extent) {
+    dispatch_team(state, sweep, extent, n_threads);
 }
 
 /* ------------------------------------------------------------------------ the loops ---- */
@@ -1135,6 +1178,21 @@ void acfdtd_run(acfdtd *s, int64_t step_offset, int64_t first, int64_t last) {
     }
 }
 
+/* Soft sources after the wall solve, so a source on a wall cell is not divided by 1 + a. The
+ * difference is formed in REAL first, as the reference forms it in its dtype, and a zero difference
+ * is skipped as it skips it. One step past the end injects -S[-1]. */
+static void inject_sources(const acfdtd_scalar *s, int64_t absolute) {
+    for (int64_t src = 0; src < s->n_sources; src++) {
+        const int64_t length = s->source_length[src];
+        if (absolute > length) continue;
+        const REAL *sig = s->source_pool + s->source_offset[src];
+        const REAL now = (absolute < length) ? sig[absolute] : (REAL)0;
+        const REAL prev = (absolute > 0) ? sig[absolute - 1] : (REAL)0;
+        const REAL delta = now - prev;
+        if (delta != 0) s->previous[s->source_index[src]] += s->src_coef * delta;
+    }
+}
+
 /* Steps [first, last) of a chunk, as above. Leaves the newest level in `current`, having swapped the
  * two pointers once per step. The caller tracks which of its two arrays that is by counting steps. */
 void acfdtd_scalar_run(acfdtd_scalar *s, int64_t first, int64_t last) {
@@ -1164,23 +1222,11 @@ void acfdtd_scalar_run(acfdtd_scalar *s, int64_t first, int64_t last) {
 
         move_scalar_membranes(s);
 
-        /* Soft sources after the wall solve, so a source on a wall cell is not divided by 1 + a.
-         * The difference is formed in REAL first, as the reference forms it in its dtype, and a
-         * zero difference is skipped as it skips it. One step past the end injects -S[-1]. */
-        for (int64_t src = 0; src < s->n_sources; src++) {
-            const int64_t length = s->source_length[src];
-            if (absolute > length) continue;
-            const REAL *sig = s->source_pool + s->source_offset[src];
-            const REAL now = (absolute < length) ? sig[absolute] : (REAL)0;
-            const REAL prev = (absolute > 0) ? sig[absolute - 1] : (REAL)0;
-            const REAL delta = now - prev;
-            if (delta != 0) s->previous[s->source_index[src]] += s->src_coef * delta;
-        }
+        inject_sources(s, absolute);
 
         /* Last, after walls and sources: a source in a solid cell is undone here, as there. */
         if (zeroes_in_sweep(s)) {
-            for (int64_t src = 0; src < s->n_sources; src++)
-                if (s->p_keep[s->source_index[src]] == 0) s->previous[s->source_index[src]] = 0;
+            zero_if_solid(s->previous, s->p_keep, s->source_index, s->n_sources);
         } else if (s->has_rigid) {
             dispatch(s, zero_rigid_sweep, s->nx);
         }
@@ -1201,8 +1247,54 @@ void acfdtd_scalar_run(acfdtd_scalar *s, int64_t first, int64_t last) {
  * the stored-state pairing (p^n, v^{n-1/2}), and the wall / layer / relaxation treatment are all
  * identical to the 3D kernel and to ac_fdtd.scheme2d; only the indexing loses an axis. The struct
  * is mirrored field for field by a ctypes Structure, and acfdtd2d_struct_size lets a test check
- * that the two still agree. It shares the one thread pool, so there is nothing new below the
- * sweeps. */
+ * that the two still agree. It shares the one thread pool. */
+
+/* One step of a plane in one sweep. What is done on a row is in two halves: `begin` reads the old
+ * pressure of the row and of its neighbours, `finish` needs what `begin` wrote for the row and for the
+ * next one. So row i - 1 is finished right after row i has begun, while both are in cache, and no row
+ * is finished before its neighbours have read it.
+ *
+ * Each thread takes the rows [starts[t], starts[t + 1]). The last row of a part waits for the first
+ * one of the next part: the calling thread finishes these few rows once all have met. */
+typedef void (*row_function)(const void *state, int32_t i);
+
+typedef struct {
+    const void *state;
+    row_function begin, finish;
+    int team;
+    int32_t starts[MAX_THREADS + 1];
+} row_plan;
+
+/* How many threads a plane deserves. With n threads a step takes its work over n, plus a time per
+ * thread to call it and wait for it: the best n grows like the square root of the work. Measured on an
+ * M2 Ultra: 2 threads for 100 x 100 cells, 5 for 300 x 300, 8 for 500 x 500. All of them on a small
+ * plane is slower than one alone. */
+#define CELLS_FOR_ONE_THREAD 3600
+
+static int team_for(int64_t cells) {
+    int team = 1;
+    while (team < n_threads && (int64_t)(team + 1) * (team + 1) * CELLS_FOR_ONE_THREAD <= cells) team++;
+    return team;
+}
+
+/* Dispatched with one unit per thread. */
+static void row_sweep(const void *state, int32_t start, int32_t end) {
+    const row_plan *plan = (const row_plan *)state;
+    for (int32_t part = start; part < end; part++) {
+        const int32_t first = plan->starts[part], last = plan->starts[part + 1];
+        for (int32_t i = first; i < last; i++) {
+            plan->begin(plan->state, i);
+            if (i > first) plan->finish(plan->state, i - 1);
+        }
+    }
+}
+
+static void run_rows(const row_plan *plan) {
+    dispatch_team(plan, row_sweep, plan->team, plan->team);
+    for (int part = 0; part < plan->team; part++)
+        if (plan->starts[part + 1] > plan->starts[part])
+            plan->finish(plan->state, plan->starts[part + 1] - 1);
+}
 
 typedef struct {
     int32_t nx, ny;
@@ -1251,166 +1343,153 @@ typedef struct {
     const uint8_t *vy_open; /* nx*(ny+1): 0 on y-faces touching a solid, else 1 */
     const uint8_t *p_keep;  /* nx*ny: 0 on solid cells, else 1 */
     int32_t has_rigid;
+    const int32_t *solid_span; /* as in acfdtd_scalar, per row: the masks are 1 outside it */
 
     /* Prescribed (hard) sources — the counterpart of add_prescribed_source in the reference scheme,
      * the building block of a shaped velocity/pressure source. Each one overwrites a node inside its
-     * window [start, start+pres_length): a pressure source sets p; a velocity source sets vx or vy
+     * window [start, start + length): a pressure source sets p; a velocity source sets vx or vy
      * (its axis). Indices are flat offsets into the matching array. The signals are rows of
      * pres_length. Timing matches the reference: velocity before the pressure update reads it,
-     * pressure as the last write before the rigid-cell clamp. */
+     * pressure as the last write before the rigid-cell clamp. The velocity ones are sorted by row
+     * i, those of row i being [pv_row[i], pv_row[i + 1]), in insertion order within a row. */
     int64_t n_pres_pressure;
     int64_t n_pres_velocity;
     int64_t pres_length;
     const int64_t *pp_index;
     const int64_t *pp_start;
+    const int64_t *pp_length;
     const REAL *pp_signal; /* n_pres_pressure rows of pres_length */
     const int32_t *pv_axis;
     const int64_t *pv_index;
     const int64_t *pv_start;
+    const int64_t *pv_length;
     const REAL *pv_signal; /* n_pres_velocity rows of pres_length */
+    const int64_t *pv_row;
+
+    int64_t absolute; /* the step being done, on the clock of the signals; set by acfdtd2d_run */
 } acfdtd2d;
 
 size_t acfdtd2d_struct_size(void) { return sizeof(acfdtd2d); }
 
-/* Velocity, layer damping folded in. vx owns the lower face on the outer axis (i), vy the lower
- * face on the inner axis (j); the loop bounds hold the four wall faces at zero without a test. */
-static void update_velocity_2d(const acfdtd2d *s, int32_t i_start, int32_t i_end) {
-    const int32_t ny = s->ny;
-    const REAL c = s->vel_coef;
-
-    for (int32_t i = i_start; i < i_end; i++) {
-        const REAL fx = s->cell[0][i];
-        const REAL *p = s->p + (int64_t)i * ny;
-
-        REAL *vy = s->vy + (int64_t)i * (ny + 1);
-        for (int32_t j = 1; j < ny; j++)
-            vy[j] = (vy[j] - c * (p[j] - p[j - 1])) * (fx * s->face[1][j]);
-
-        if (i >= 1) {
-            REAL *vx = s->vx + (int64_t)i * ny;
-            const REAL *pi = p - ny;
-            const REAL gx = s->face[0][i];
-            for (int32_t j = 0; j < ny; j++)
-                vx[j] = (vx[j] - c * (p[j] - pi[j])) * (gx * s->cell[1][j]);
-        }
-    }
-}
-
-/* Pressure, including the relaxation states; no layer damping here, for the same reason as 3D. */
-static void update_pressure_2d(const acfdtd2d *s, int32_t i_start, int32_t i_end) {
-    const int32_t ny = s->ny;
-    const int64_t n_cells = (int64_t)s->nx * ny;
-    const REAL coef = s->pres_coef;
-    const int32_t n_relax = s->n_relax;
-
-    for (int32_t i = i_start; i < i_end; i++) {
-        const int64_t row = (int64_t)i * ny;
-        REAL *p = s->p + row;
-        const REAL *vx = s->vx + row;
-        const REAL *vx_next = s->vx + row + ny;
-        const REAL *vy = s->vy + (int64_t)i * (ny + 1);
-
-        for (int32_t j = 0; j < ny; j++) {
-            const REAL divergence = (vx_next[j] - vx[j]) + (vy[j + 1] - vy[j]);
-
-            REAL added = s->relax_scale * divergence;
-            for (int32_t r = 0; r < n_relax; r++) {
-                REAL *state = s->psi + (int64_t)r * n_cells + row;
-                const REAL target = s->relax_gain[r] * divergence;
-                const REAL offset = state[j] - target;
-                state[j] = target + s->relax_decay[r] * offset;
-                added += s->relax_mean[r] * offset;
-            }
-            p[j] += added - coef * divergence;
-        }
-    }
-}
-
-static void damp_pressure_2d(const acfdtd2d *s, int32_t i_start, int32_t i_end) {
-    const int32_t ny = s->ny;
-    for (int32_t i = i_start; i < i_end; i++) {
-        REAL *p = s->p + (int64_t)i * ny;
-        const REAL g = s->cell[0][i];
-        for (int32_t j = 0; j < ny; j++) p[j] *= g * s->cell[1][j];
-    }
-}
-
-/* Hold the velocity at zero on every face touching a solid cell, after the velocity update and
- * before the pressure update reads it. Multiplying by the 0/1 open-face masks is v.n = 0 on those
- * faces and a no-op everywhere else; it follows the write pattern of update_velocity_2d so a thread
- * touches only its own block. The boundary faces are already zero, so masking them is harmless. */
-static void mask_velocity_2d(const acfdtd2d *s, int32_t i_start, int32_t i_end) {
-    const int32_t ny = s->ny;
-    for (int32_t i = i_start; i < i_end; i++) {
-        REAL *vy = s->vy + (int64_t)i * (ny + 1);
-        const uint8_t *vyo = s->vy_open + (int64_t)i * (ny + 1);
-        for (int32_t j = 0; j < ny + 1; j++) vy[j] *= (REAL)vyo[j];
-
-        if (i >= 1) {
-            REAL *vx = s->vx + (int64_t)i * ny;
-            const uint8_t *vxo = s->vx_open + (int64_t)i * ny;
-            for (int32_t j = 0; j < ny; j++) vx[j] *= (REAL)vxo[j];
-        }
-    }
-}
-
-/* Hold the pressure at zero on solid cells, as the last field operation of the step. With every
- * bounding face already zeroed this is what the divergence would give anyway; it is applied
- * explicitly so the recorded state has exact zeros inside solids. */
-static void zero_rigid_pressure_2d(const acfdtd2d *s, int32_t i_start, int32_t i_end) {
-    const int32_t ny = s->ny;
-    for (int32_t i = i_start; i < i_end; i++) {
-        REAL *p = s->p + (int64_t)i * ny;
-        const uint8_t *keep = s->p_keep + (int64_t)i * ny;
-        for (int32_t j = 0; j < ny; j++) p[j] *= (REAL)keep[j];
-    }
-}
-
-static void velocity_sweep_2d(const void *state, int32_t start, int32_t end) {
-    update_velocity_2d((const acfdtd2d *)state, start, end);
-}
-static void pressure_sweep_2d(const void *state, int32_t start, int32_t end) {
-    update_pressure_2d((const acfdtd2d *)state, start, end);
-}
-static void damping_sweep_2d(const void *state, int32_t start, int32_t end) {
-    damp_pressure_2d((const acfdtd2d *)state, start, end);
-}
-static void mask_velocity_sweep_2d(const void *state, int32_t start, int32_t end) {
-    mask_velocity_2d((const acfdtd2d *)state, start, end);
-}
-static void zero_pressure_sweep_2d(const void *state, int32_t start, int32_t end) {
-    zero_rigid_pressure_2d((const acfdtd2d *)state, start, end);
-}
-
-static void gather_walls_2d(const acfdtd2d *s) {
-    for (int64_t w = 0; w < s->n_wall; w++) s->wall_scratch[w] = s->p[s->wall_index[w]];
-}
-
-static void finish_walls_2d(const acfdtd2d *s) {
-    for (int64_t w = 0; w < s->n_wall; w++) {
-        const int64_t index = s->wall_index[w];
-        s->p[index] = s->p[index] * s->wall_from_updated[w] -
-                      s->wall_scratch[w] * s->wall_from_previous[w];
-    }
-}
-
-/* Overwrite the prescribed velocity faces for this step, after the velocity update and before the
- * pressure update reads them (a driven piston). Serial: the count is small and scattered. */
-static void apply_prescribed_velocity_2d(const acfdtd2d *s, int64_t absolute) {
-    for (int64_t k = 0; k < s->n_pres_velocity; k++) {
-        const int64_t offset = absolute - s->pv_start[k];
-        if (offset >= 0 && offset < s->pres_length) {
+/* The prescribed velocity faces of row i: after the velocity update, before the pressure update
+ * reads them (a driven piston). */
+static void drive_velocity_row_2d(const acfdtd2d *s, int32_t i) {
+    for (int64_t k = s->pv_row[i]; k < s->pv_row[i + 1]; k++) {
+        const int64_t offset = s->absolute - s->pv_start[k];
+        if (offset >= 0 && offset < s->pv_length[k]) {
             REAL *v = (s->pv_axis[k] == 0) ? s->vx : s->vy;
             v[s->pv_index[k]] = s->pv_signal[k * s->pres_length + offset];
         }
     }
 }
 
+/* The velocity of row i: vx on the faces below its cells on the outer axis, vy on the inner one. The
+ * loop bounds hold the four wall faces at zero without a test. Layer damping is folded in; without a
+ * layer its factors are all 1. A face against a solid is then held at zero (v.n = 0), in the span of
+ * the row that the solids touch. */
+static void velocity_row_2d(const void *state, int32_t i) {
+    const acfdtd2d *s = (const acfdtd2d *)state;
+    const int64_t ny = s->ny;
+    const REAL c = s->vel_coef;
+    const REAL *restrict p = s->p + i * ny;
+    REAL *restrict vy = s->vy + i * (ny + 1);
+    REAL *restrict vx = s->vx + i * ny;
+
+    if (s->has_layer) {
+        const REAL fx = s->cell[0][i], gx = s->face[0][i];
+        const REAL *restrict face = s->face[1], *restrict cell = s->cell[1];
+        for (int64_t j = 1; j < ny; j++) vy[j] = (vy[j] - c * (p[j] - p[j - 1])) * (fx * face[j]);
+        if (i > 0)
+            for (int64_t j = 0; j < ny; j++) vx[j] = (vx[j] - c * (p[j] - p[j - ny])) * (gx * cell[j]);
+        /* The wall faces are at 0, unless a source has left one moving: the layer damps it. */
+        vy[0] *= fx * face[0];
+        if (i == 0)
+            for (int64_t j = 0; j < ny; j++) vx[j] *= gx * cell[j];
+    } else {
+        for (int64_t j = 1; j < ny; j++) vy[j] = vy[j] - c * (p[j] - p[j - 1]);
+        if (i > 0)
+            for (int64_t j = 0; j < ny; j++) vx[j] = vx[j] - c * (p[j] - p[j - ny]);
+    }
+
+    if (s->n_pres_velocity) drive_velocity_row_2d(s, i);
+    if (s->has_rigid) {
+        const int64_t low = s->solid_span[2 * i], high = s->solid_span[2 * i + 1];
+        const uint8_t *restrict y_open = s->vy_open + i * (ny + 1);
+        const uint8_t *restrict x_open = s->vx_open + i * ny;
+        for (int64_t j = low; j < high; j++) vy[j] *= (REAL)y_open[j];
+        for (int64_t j = low; j < high; j++) vx[j] *= (REAL)x_open[j];
+    }
+}
+
+/* n cells of the pressure update, with the relaxation states: one plain loop per state, over few
+ * enough cells for the divergence to stay in the L1 cache. Each cell sees
+ *     added = scale d + sum over the states of mean (state - gain d),   p += added - coef d. */
+static void advance_pressure_2d(const acfdtd2d *s, int64_t first, int64_t n, const REAL *restrict vx,
+                                const REAL *restrict vx_next, const REAL *restrict vy) {
+    const int64_t n_cells = (int64_t)s->nx * s->ny;
+    const REAL coef = s->pres_coef, scale = s->relax_scale;
+    REAL *restrict p = s->p + first;
+    if (s->n_relax == 0) {
+        for (int64_t j = 0; j < n; j++)
+            p[j] -= coef * ((vx_next[j] - vx[j]) + (vy[j + 1] - vy[j]));
+        return;
+    }
+    REAL divergence[EXACT_BLOCK], added[EXACT_BLOCK];
+    for (int64_t j = 0; j < n; j++) {
+        divergence[j] = (vx_next[j] - vx[j]) + (vy[j + 1] - vy[j]);
+        added[j] = scale * divergence[j];
+    }
+    for (int32_t r = 0; r < s->n_relax; r++) {
+        REAL *restrict psi = s->psi + r * n_cells + first;
+        const REAL gain = s->relax_gain[r], decay = s->relax_decay[r], mean = s->relax_mean[r];
+        for (int64_t j = 0; j < n; j++) {
+            const REAL target = gain * divergence[j];
+            const REAL offset = psi[j] - target;
+            psi[j] = target + decay * offset;
+            added[j] += mean * offset;
+        }
+    }
+    for (int64_t j = 0; j < n; j++) p[j] += added[j] - coef * divergence[j];
+}
+
+/* The pressure of row i, then its walls, the damping of the layer and its solids. Each of these
+ * concerns the row alone: in turn on every row, or each on the whole plane, gives the same bits. */
+static void pressure_row_2d(const void *state, int32_t i) {
+    const acfdtd2d *s = (const acfdtd2d *)state;
+    const int64_t ny = s->ny, row = i * ny;
+    REAL *restrict p = s->p + row;
+    const REAL *vx = s->vx + row, *vy = s->vy + i * (ny + 1);
+
+    const int64_t first_wall = first_entry_from(s->wall_index, s->n_wall, row);
+    int64_t end_wall = first_wall;
+    for (; end_wall < s->n_wall && s->wall_index[end_wall] < row + ny; end_wall++)
+        s->wall_scratch[end_wall] = s->p[s->wall_index[end_wall]];
+
+    for (int64_t j = 0; j < ny; j += EXACT_BLOCK) {
+        const int64_t n = (ny - j < EXACT_BLOCK) ? ny - j : EXACT_BLOCK;
+        advance_pressure_2d(s, row + j, n, vx + j, vx + ny + j, vy + j);
+    }
+
+    for (int64_t w = first_wall; w < end_wall; w++) {
+        const int64_t index = s->wall_index[w];
+        s->p[index] = s->p[index] * s->wall_from_updated[w] -
+                      s->wall_scratch[w] * s->wall_from_previous[w];
+    }
+    if (s->has_layer) {
+        const REAL g = s->cell[0][i];
+        const REAL *restrict cell = s->cell[1];
+        for (int64_t j = 0; j < ny; j++) p[j] *= g * cell[j];
+    }
+    if (s->has_rigid)
+        for (int64_t j = s->solid_span[2 * i]; j < s->solid_span[2 * i + 1]; j++)
+            if (s->p_keep[row + j] == 0) p[j] = 0;
+}
+
 /* Overwrite the prescribed pressure nodes, after the volume sources and before the rigid clamp. */
-static void apply_prescribed_pressure_2d(const acfdtd2d *s, int64_t absolute) {
+static void apply_prescribed_pressure_2d(const acfdtd2d *s) {
     for (int64_t k = 0; k < s->n_pres_pressure; k++) {
-        const int64_t offset = absolute - s->pp_start[k];
-        if (offset >= 0 && offset < s->pres_length)
+        const int64_t offset = s->absolute - s->pp_start[k];
+        if (offset >= 0 && offset < s->pp_length[k])
             s->p[s->pp_index[k]] = s->pp_signal[k * s->pres_length + offset];
     }
 }
@@ -1418,25 +1497,26 @@ static void apply_prescribed_pressure_2d(const acfdtd2d *s, int64_t absolute) {
 void acfdtd2d_run(acfdtd2d *s, int64_t step_offset) {
     if (n_threads == 0) acfdtd_set_threads(0);
 
+    row_plan plan = {.state = s, .begin = velocity_row_2d, .finish = pressure_row_2d};
+    plan.team = team_for((int64_t)s->nx * s->ny);
+    for (int part = 0; part <= plan.team; part++)
+        plan.starts[part] = (int32_t)((int64_t)s->nx * part / plan.team);
+
     for (int64_t step = 0; step < s->n_steps; step++) {
-        const int64_t absolute = step_offset + step;
-
-        dispatch(s, velocity_sweep_2d, s->nx);
-        if (s->n_pres_velocity) apply_prescribed_velocity_2d(s, absolute);
-        if (s->has_rigid) dispatch(s, mask_velocity_sweep_2d, s->nx);
-
-        if (s->n_wall) gather_walls_2d(s);
-        dispatch(s, pressure_sweep_2d, s->nx);
-        if (s->n_wall) finish_walls_2d(s);
-        if (s->has_layer) dispatch(s, damping_sweep_2d, s->nx);
+        s->absolute = step_offset + step;
+        run_rows(&plan);
 
         for (int64_t source = 0; source < s->n_sources; source++)
-            if (absolute < s->source_length)
+            if (s->absolute < s->source_length)
                 s->p[s->source_index[source]] +=
-                    s->src_coef * s->source_signal[source * s->source_length + absolute];
+                    s->src_coef * s->source_signal[source * s->source_length + s->absolute];
+        apply_prescribed_pressure_2d(s);
 
-        if (s->n_pres_pressure) apply_prescribed_pressure_2d(s, absolute);
-        if (s->has_rigid) dispatch(s, zero_pressure_sweep_2d, s->nx);
+        /* The rows have zeroed their solids: only what was written since can be in one. */
+        if (s->has_rigid) {
+            zero_if_solid(s->p, s->p_keep, s->source_index, s->n_sources);
+            zero_if_solid(s->p, s->p_keep, s->pp_index, s->n_pres_pressure);
+        }
 
         for (int64_t receiver = 0; receiver < s->n_receivers; receiver++)
             s->recording[receiver * s->n_steps + step] = s->p[s->receiver_index[receiver]];
@@ -1445,47 +1525,18 @@ void acfdtd2d_run(acfdtd2d *s, int64_t step_offset) {
 
 /* ================================================= the pressure-only 2D kernel =========== */
 
-/* The plane counterpart of acfdtd_scalar: the pressure-velocity 2D scheme with the velocity
- * eliminated, so two cell arrays instead of three and one sweep instead of two. It is the same
- * scheme, not an approximation -- started from previous == current (v = 0) it reproduces
- * AcousticFDTD2D to the last bit -- and it mirrors ac_fdtd.scalar2d.ScalarFDTD2D: a Neumann
- * (mirrored-ghost) Laplacian for rigid walls, closed faces next to a solid cell for obstacles, and
- * the three-level locally-reacting wall relation (1+a) p^{n+1} = 2 p^n - (1-a) p^{n-1} + lam^2 L_N,
- * applied as a post-pass on the wall cells. An open boundary is the CFS-CPML shell of
- * ac_fdtd.cpml2d: a p-v + CPML update on the shell cells that overwrites the scalar update there,
- * with its velocity and memory fields stored in the shell only (see cpml_velocity_2d). */
+/* The plane counterpart of acfdtd_scalar, and nearly the same thing: a plane of nx x ny cells is a
+ * slab of nx x 1 x ny cells with rigid sides. It has no face along the axis of one cell, so the
+ * Laplacian, the walls, the solids and the faces of the shell come out in the order
+ * ac_fdtd.scalar2d.ScalarFDTD2D has them, and the 3D functions above do them: `wave` describes the
+ * slab, y being its z. Started from previous == current (v = 0) it reproduces AcousticFDTD2D.
+ *
+ * What is its own: a loop for the air, without the faces of the missing axis; the pressure step of
+ * the shell, whose terms the 2D reference adds in another order; and the prescribed sources. */
 typedef struct {
-    int32_t nx, ny;
-    int64_t n_wall;
-    int64_t n_sources;
-    int64_t n_receivers;
-    int64_t n_steps;
-    int64_t source_length;
-    REAL lambda_squared; /* (c dt / dx)^2 */
-    REAL src_coef;       /* rho c^2 dt */
-    REAL vel_coef;       /* dt / (rho dx): the momentum step of a driven face */
-    REAL pres_coef;      /* rho c^2 dt / dx: what one face flux does to a cell */
-
-    REAL *current;
-    REAL *previous; /* the oldest level, overwritten with the newest; pointers swap each step */
-
-    /* Rigid obstacles (0/1 face-open factors and a solid-cell mask), all NULL when has_rigid is 0. */
-    const uint8_t *x_open; /* (nx-1)*ny: 0 on x-faces touching a solid, else 1 */
-    const uint8_t *y_open; /* nx*(ny-1): 0 on y-faces touching a solid, else 1 */
-    const uint8_t *p_keep; /* nx*ny: 0 on solid cells, else 1 */
-    int32_t has_rigid;
-
-    /* Locally-reacting walls, as the three-level relation. wall_a is a = c dt xi / (2 dx), summed
-     * over the walls at a corner; wall_scratch saves p^{n-1} at the wall cells before the sweep. */
-    const int64_t *wall_index;
-    const REAL *wall_a;
-    REAL *wall_scratch;
-
-    const int64_t *source_index;
-    const REAL *source_signal; /* n_sources rows of source_length */
-
-    const int64_t *receiver_index;
-    REAL *recording; /* n_receivers rows of n_steps */
+    acfdtd_scalar wave;
+    REAL vel_coef;  /* dt / (rho dx): the momentum step of a driven face */
+    REAL pres_coef; /* rho c^2 dt / dx: what one face flux does to a cell */
 
     /* Driven velocity faces and prescribed windows, as ac_fdtd.scalar2d keeps them. A face is the
      * lower face of one cell: face_lower is -1 on a wall line. face_value holds v^{n-1/2} per face
@@ -1510,125 +1561,116 @@ typedef struct {
     const int64_t *window_length;
     const int64_t *window_offset;
     const REAL *window_pool;
-
-    /* The CFS-CPML shell, as ac_fdtd.scalar2d._apply_cpml computes it; n_cpml_regions is 0 without
-     * one. The shell is cut into disjoint rectangles, one per lined wall (the x slabs take the
-     * corners), and each region stores its own cells and every face bordering them: psi_px,
-     * psi_py on (i1-i0)*(j1-j0) cells, vx and psi_vx on (i1-i0+1)*(j1-j0) faces, vy and psi_vy on
-     * (i1-i0)*(j1-j0+1) faces, row-major with y contiguous, at the offsets in cpml_region. A face
-     * on the border between two regions is therefore stored twice; both copies see the same
-     * pressure and the same profiles, so they stay equal to the last bit, and no region ever
-     * reads another's storage -- which is what lets the regions run without any synchronisation
-     * beyond the one barrier between the face sweep and the cell sweep. The domain's own wall
-     * lines (face 0 and face n) are never updated and stay at zero, as in the reference. Units
-     * are the dispatch extents: one velocity unit per face row, one pressure unit per cell row. */
-    int64_t n_cpml_regions;
-    const int64_t *cpml_region; /* CPML_COLUMNS entries per region, see the enum below */
-    int32_t cpml_velocity_units;
-    int32_t cpml_pressure_units;
-    REAL inverse_dx; /* 1/dx: the CPML gradients carry it explicitly */
-    REAL cpml_cv;    /* dt / rho */
-    REAL cpml_cp;    /* rho c^2 dt */
-    /* Profiles from cpml_axis_profiles: _p at cell centres (n), _v at faces (n + 1). */
-    const REAL *kx_p, *bx_p, *ax_p;
-    const REAL *ky_p, *by_p, *ay_p;
-    const REAL *kx_v, *bx_v, *ax_v;
-    const REAL *ky_v, *by_v, *ay_v;
-    REAL *vx, *psi_vx;
-    REAL *vy, *psi_vy;
-    REAL *psi_px, *psi_py;
 } acfdtd2d_scalar;
-
-/* Columns of one row of cpml_region: the rectangle [i0, i1) x [j0, j1), the region's offsets into
- * the cell, x-face and y-face pools, and the first velocity and pressure unit it owns. */
-enum {
-    CPML_I0,
-    CPML_I1,
-    CPML_J0,
-    CPML_J1,
-    CPML_CELLS,
-    CPML_XFACES,
-    CPML_YFACES,
-    CPML_VUNIT,
-    CPML_PUNIT,
-    CPML_COLUMNS
-};
 
 size_t acfdtd2d_scalar_struct_size(void) { return sizeof(acfdtd2d_scalar); }
 
-/* The discrete Laplacian of ac_fdtd.scalar2d._laplacian at one cell, accumulated in the same
- * order as the NumPy code: the x-face flux on the upper side, then the lower side, then the same
- * on y. Each term is the face flux times its open-face mask when obstacles exist. The order is
- * part of the contract (the compiled kernel is checked bit for bit against the NumPy reference),
- * because a different summation of the same terms rounds differently. */
-static inline REAL laplacian_2d(const acfdtd2d_scalar *s, int32_t i, int32_t j) {
-    const int32_t nx = s->nx, ny = s->ny;
-    const int64_t c = (int64_t)i * ny + j;
-    const REAL *cur = s->current;
-    const REAL here = cur[c];
-    REAL lap = 0;
-    if (!s->has_rigid) {
-        if (i < nx - 1) lap += cur[c + ny] - here;
-        if (i > 0) lap -= here - cur[c - ny];
-        if (j < ny - 1) lap += cur[c + 1] - here;
-        if (j > 0) lap -= here - cur[c - 1];
-    } else {
-        if (i < nx - 1) lap += (REAL)s->x_open[c] * (cur[c + ny] - here);
-        if (i > 0) lap -= (REAL)s->x_open[c - ny] * (here - cur[c - ny]);
-        if (j < ny - 1) lap += (REAL)s->y_open[(int64_t)i * (ny - 1) + j] * (cur[c + 1] - here);
-        if (j > 0) lap -= (REAL)s->y_open[(int64_t)i * (ny - 1) + j - 1] * (here - cur[c - 1]);
+/* exact_air for a plane: cells with four open faces. */
+static void exact_air_2d(const acfdtd_scalar *s, int64_t row, int64_t start, int64_t end) {
+    const int64_t ny = s->nz;
+    const REAL scale = s->lambda_squared;
+    const REAL *restrict cur = s->current + row;
+    REAL *restrict out = s->previous + row;
+    for (int64_t j = start; j < end; j++) {
+        const REAL here = cur[j];
+        REAL lap = 0; /* 0 + d is not d when d is -0 */
+        lap += cur[j + ny] - here;
+        lap -= here - cur[j - ny];
+        lap += cur[j + 1] - here;
+        lap -= here - cur[j - 1];
+        out[j] = (2 * here - out[j]) + scale * lap;
     }
-    return lap;
 }
 
-/* One sweep writes the new level into `previous` from `current` (p^n) and `previous` (p^{n-1}).
- * The y axis is contiguous. The rigid-wall Neumann condition is the boundary test on each face
- * contributing nothing off the grid; obstacles close individual interior faces via the masks. */
-static void scalar_sweep_2d(const acfdtd2d_scalar *s, int32_t i_start, int32_t i_end) {
-    const REAL scale = s->lambda_squared;
+/* wave_plane_exact for a plane: the wave update of row i up to the shell, then its wall cells. */
+static void wave_row_2d(const acfdtd_scalar *s, int32_t i) {
+    const int32_t ny = s->nz;
+    const int64_t row = (int64_t)i * ny;
+    const int32_t start = s->inner[4], end = s->inner[5];
+    const int64_t first_wall = first_entry_from(s->wall_index, s->n_wall, row);
+    int64_t wall = first_wall;
+    for (; wall < s->n_wall && s->wall_index[wall] < row + ny; wall++)
+        s->wall_scratch[wall] = s->previous[s->wall_index[wall]];
 
-    for (int32_t i = i_start; i < i_end; i++) {
-        const int64_t row = (int64_t)i * s->ny;
-        const REAL *cur = s->current + row;
-        REAL *out = s->previous + row;
-        for (int32_t j = 0; j < s->ny; j++) {
-            out[j] = 2 * cur[j] - out[j] + scale * laplacian_2d(s, i, j);
+    int32_t low = 0, high = 0;
+    if (s->has_rigid) {
+        low = (int32_t)clamped(s->solid_span[2 * i], start, end);
+        high = (int32_t)clamped(s->solid_span[2 * i + 1], start, end);
+    }
+    if (i == 0 || i == s->nx - 1 || ny < 3) {
+        exact_cells(s, i, 0, start, end, low < high);
+    } else {
+        const int32_t first_air = (start > 0) ? start : 1;
+        const int32_t end_air = (end < ny) ? end : ny - 1;
+        if (low >= high) low = high = first_air; /* all of it is after the span */
+        if (start == 0 && low > 0) exact_cell(s, i, 0, 0);
+        exact_air_2d(s, row, first_air, low);
+        exact_cells(s, i, 0, low, high, 1);
+        exact_air_2d(s, row, high, end_air);
+        if (end == ny && high < ny) exact_cell(s, i, 0, ny - 1);
+    }
+
+    finish_scalar_walls(s, first_wall, wall);
+}
+
+/* The CPML pressure step on n cells of one row, as ac_fdtd.scalar2d._apply_cpml adds it up:
+ *     p^{n+1} = p^n - cp (((d_x / kappa_x + psi_px) + d_y / kappa_y) + psi_py)
+ * The second axis comes in two terms, where the 3D reference adds each axis as a whole. As in
+ * layer_divergence, an axis that is not damped leaves its memory at 0 untouched. */
+static void layer_pressure_2d(const acfdtd_scalar *s, const int64_t *region, int64_t r, int64_t from,
+                              int64_t n, int plain_y) {
+    const int64_t i = region[CPML3_I0] + r, ny = s->nz, nj = region[CPML3_K1] - region[CPML3_K0];
+    const int64_t c = from - region[CPML3_K0]; /* the first cell in the arrays of the region */
+    const REAL inverse_dx = s->inverse_dx, cp = s->cpml_cp;
+    const REAL *restrict vx = s->vx + region[CPML3_XFACES] + r * nj + c;
+    const REAL *restrict vx_upper = vx + nj;
+    const REAL *restrict vy = s->vz + region[CPML3_ZFACES] + r * (nj + 1) + c;
+    REAL *restrict psi_x = s->psi_px + region[CPML3_CELLS] + r * nj + c;
+    REAL *restrict psi_y = s->psi_pz + region[CPML3_CELLS] + r * nj + c;
+    const REAL *restrict cur = s->current + i * ny + from;
+    REAL *restrict out = s->previous + i * ny + from;
+    const REAL *restrict kappa = s->kz_p + from, *restrict b = s->bz_p + from;
+    const REAL *restrict a = s->az_p + from;
+    REAL sum[EXACT_BLOCK];
+
+    for (int64_t j = 0; j < n; j++) sum[j] = 0;
+    layer_divergence(sum, psi_x, vx_upper, vx, n, inverse_dx, s->kx_p[i], s->bx_p[i], s->ax_p[i]);
+    if (plain_y) {
+        for (int64_t j = 0; j < n; j++)
+            out[j] = cur[j] - cp * (sum[j] + (vy[j + 1] - vy[j]) * inverse_dx + 0);
+    } else {
+        for (int64_t j = 0; j < n; j++) {
+            const REAL divergence = (vy[j + 1] - vy[j]) * inverse_dx;
+            psi_y[j] = b[j] * psi_y[j] + a[j] * divergence;
+            out[j] = cur[j] - cp * (sum[j] + divergence / kappa[j] + psi_y[j]);
         }
     }
 }
 
-static void zero_rigid_pressure_scalar_2d(const acfdtd2d_scalar *s, int32_t i_start, int32_t i_end) {
-    const int32_t ny = s->ny;
-    for (int32_t i = i_start; i < i_end; i++) {
-        REAL *p = s->previous + (int64_t)i * ny;
-        const uint8_t *keep = s->p_keep + (int64_t)i * ny;
-        for (int32_t j = 0; j < ny; j++) p[j] *= (REAL)keep[j];
-    }
+/* The first half of row i: the wave update inside the shell, and the faces of the shell. */
+static void begin_scalar_row_2d(const void *state, int32_t i) {
+    const acfdtd_scalar *s = (const acfdtd_scalar *)state;
+    if (i >= s->inner[0] && i < s->inner[1]) wave_row_2d(s, i);
+    layer_velocity_plane(s, i);
 }
 
-static void scalar_sweep_2d_dispatch(const void *state, int32_t start, int32_t end) {
-    scalar_sweep_2d((const acfdtd2d_scalar *)state, start, end);
-}
-static void zero_scalar_pressure_dispatch_2d(const void *state, int32_t start, int32_t end) {
-    zero_rigid_pressure_scalar_2d((const acfdtd2d_scalar *)state, start, end);
-}
-
-/* Three-level wall post-pass, as ac_fdtd.scalar2d._apply_impedance_walls:
- * (1 + a) p^{n+1} = 2 p^n - (1 - a) p^{n-1} + lam^2 L_N(p^n), evaluated at the wall cells from
- * the same Laplacian the sweep used (recomputed here, not read back, so the sweep's values at
- * these cells are simply overwritten). */
-static void finish_scalar_walls_2d(acfdtd2d_scalar *s) {
-    const REAL scale = s->lambda_squared;
-    for (int64_t w = 0; w < s->n_wall; w++) {
-        const int64_t index = s->wall_index[w];
-        const int32_t i = (int32_t)(index / s->ny);
-        const int32_t j = (int32_t)(index % s->ny);
-        const REAL a = s->wall_a[w];
-        const REAL here = s->current[index];
-        const REAL before = s->wall_scratch[w];
-        s->previous[index] =
-            (2 * here - (1 - a) * before + scale * laplacian_2d(s, i, j)) / (1 + a);
+/* The second half, once the faces above the row are written: the cells of the shell, which are its
+ * alone (no wall and no driven face is in there), then the solids. */
+static void finish_scalar_row_2d(const void *state, int32_t i) {
+    const acfdtd_scalar *s = (const acfdtd_scalar *)state;
+    for (int64_t k = 0; k < s->n_cpml_regions; k++) {
+        const int64_t *region = s->cpml_region + k * CPML3_COLUMNS;
+        if (i < region[CPML3_I0] || i >= region[CPML3_I1]) continue;
+        const int64_t end = region[CPML3_K1];
+        for (int64_t j = region[CPML3_K0]; j < end;) { /* damped, plain, damped */
+            const int plain = j >= s->z_plain_p[0] && j < s->z_plain_p[1];
+            int64_t to = plain ? s->z_plain_p[1] : (j < s->z_plain_p[0]) ? s->z_plain_p[0] : end;
+            to = clamped(to, j + 1, (end - j < EXACT_BLOCK) ? end : j + EXACT_BLOCK);
+            layer_pressure_2d(s, region, i - region[CPML3_I0], j, to - j, plain);
+            j = to;
+        }
     }
+    if (s->has_rigid) zero_rigid_pressure(s, i, i + 1);
 }
 
 /* Driven velocity faces, as ac_fdtd.scalar2d._update_velocity_faces. Runs after the wall pass
@@ -1646,8 +1688,8 @@ static void update_velocity_faces_2d(acfdtd2d_scalar *s, int64_t absolute) {
         s->face_driven[f] = 1;
     }
 
-    const REAL *cur = s->current;
-    REAL *out = s->previous;
+    const REAL *cur = s->wave.current;
+    REAL *out = s->wave.previous;
     for (int64_t f = 0; f < s->n_faces; f++) {
         REAL *value = s->face_value + f;
         if (s->face_closed[f]) {
@@ -1667,111 +1709,6 @@ static void update_velocity_faces_2d(acfdtd2d_scalar *s, int64_t absolute) {
     }
 }
 
-/* The region a dispatch unit belongs to: there are at most four, so a scan is as fast as any
- * lookup. `column` is CPML_VUNIT or CPML_PUNIT; `rows_extra` is 1 for face rows (one more than
- * cell rows), 0 for cell rows. */
-static const int64_t *cpml_region_of(const acfdtd2d_scalar *s, int32_t unit, int column,
-                                     int rows_extra) {
-    for (int64_t k = 0; k < s->n_cpml_regions; k++) {
-        const int64_t *region = s->cpml_region + k * CPML_COLUMNS;
-        const int64_t rows = region[CPML_I1] - region[CPML_I0] + rows_extra;
-        if (unit >= region[column] && unit < region[column] + rows) return region;
-    }
-    return NULL;
-}
-
-/* The CPML velocity step of ac_fdtd.scalar2d._apply_cpml, one face row per unit: the x faces of
- * row i0 + r and, while r is a cell row, the y faces of that cell row. Per face, in the
- * reference's operation order:
- *     g = (p_upper - p_lower) * (1/dx)
- *     g = g * open, 0 on a face touching a solid, whose psi and v then stay at 0
- *     psi = b psi + a g
- *     v = v - cv (g / kappa + psi)
- * reading only p^n (`current`), so every face is independent of every other. */
-static void cpml_velocity_2d(const acfdtd2d_scalar *s, int32_t start, int32_t end) {
-    const int32_t nx = s->nx, ny = s->ny;
-    const REAL inverse_dx = s->inverse_dx, cv = s->cpml_cv;
-    const REAL *cur = s->current;
-    for (int32_t unit = start; unit < end; unit++) {
-        const int64_t *region = cpml_region_of(s, unit, CPML_VUNIT, 1);
-        const int64_t i0 = region[CPML_I0], i1 = region[CPML_I1];
-        const int64_t j0 = region[CPML_J0], j1 = region[CPML_J1];
-        const int64_t nj = j1 - j0;
-        const int64_t r = unit - region[CPML_VUNIT];
-
-        const int64_t fi = i0 + r; /* x face between cells fi - 1 and fi */
-        if (fi > 0 && fi < nx) {
-            REAL *v = s->vx + region[CPML_XFACES] + r * nj;
-            REAL *psi = s->psi_vx + region[CPML_XFACES] + r * nj;
-            const REAL b = s->bx_v[fi], a = s->ax_v[fi], kappa = s->kx_v[fi];
-            for (int64_t c = 0; c < nj; c++) {
-                const int64_t here = fi * ny + j0 + c;
-                REAL g = (cur[here] - cur[here - ny]) * inverse_dx;
-                if (s->has_rigid) g *= (REAL)s->x_open[here - ny];
-                psi[c] = b * psi[c] + a * g;
-                v[c] = v[c] - cv * (g / kappa + psi[c]);
-            }
-        }
-
-        if (r < i1 - i0) {
-            const int64_t i = i0 + r;
-            REAL *v = s->vy + region[CPML_YFACES] + r * (nj + 1);
-            REAL *psi = s->psi_vy + region[CPML_YFACES] + r * (nj + 1);
-            for (int64_t c = 0; c <= nj; c++) {
-                const int64_t fj = j0 + c; /* y face between cells fj - 1 and fj */
-                if (fj <= 0 || fj >= ny) continue;
-                const int64_t here = i * ny + fj;
-                REAL g = (cur[here] - cur[here - 1]) * inverse_dx;
-                if (s->has_rigid) g *= (REAL)s->y_open[i * (ny - 1) + fj - 1];
-                psi[c] = s->by_v[fj] * psi[c] + s->ay_v[fj] * g;
-                v[c] = v[c] - cv * (g / s->ky_v[fj] + psi[c]);
-            }
-        }
-    }
-}
-
-/* The CPML pressure step, one cell row per unit, overwriting p^{n+1} (`previous`) on the shell:
- *     d_x = (vx_upper - vx_lower) * (1/dx),   psi_px = b psi_px + a d_x     (same on y)
- *     p^{n+1} = p^n - cp (d_x / kappa_x + psi_px + d_y / kappa_y + psi_py)
- * summed left to right, as NumPy does. Reads only this region's faces, written by the previous
- * sweep. */
-static void cpml_pressure_2d(const acfdtd2d_scalar *s, int32_t start, int32_t end) {
-    const int32_t ny = s->ny;
-    const REAL inverse_dx = s->inverse_dx, cp = s->cpml_cp;
-    const REAL *cur = s->current;
-    REAL *out = s->previous;
-    for (int32_t unit = start; unit < end; unit++) {
-        const int64_t *region = cpml_region_of(s, unit, CPML_PUNIT, 0);
-        const int64_t j0 = region[CPML_J0], nj = region[CPML_J1] - j0;
-        const int64_t r = unit - region[CPML_PUNIT];
-        const int64_t i = region[CPML_I0] + r;
-
-        const REAL *vx_lower = s->vx + region[CPML_XFACES] + r * nj;
-        const REAL *vx_upper = vx_lower + nj;
-        const REAL *vy = s->vy + region[CPML_YFACES] + r * (nj + 1);
-        REAL *psi_x = s->psi_px + region[CPML_CELLS] + r * nj;
-        REAL *psi_y = s->psi_py + region[CPML_CELLS] + r * nj;
-        const REAL bx = s->bx_p[i], ax = s->ax_p[i], kx = s->kx_p[i];
-        for (int64_t c = 0; c < nj; c++) {
-            const int64_t j = j0 + c;
-            const REAL divergence_x = (vx_upper[c] - vx_lower[c]) * inverse_dx;
-            psi_x[c] = bx * psi_x[c] + ax * divergence_x;
-            const REAL divergence_y = (vy[c + 1] - vy[c]) * inverse_dx;
-            psi_y[c] = s->by_p[j] * psi_y[c] + s->ay_p[j] * divergence_y;
-            const int64_t cell = (int64_t)i * ny + j;
-            out[cell] = cur[cell] - cp * (divergence_x / kx + psi_x[c] + divergence_y / s->ky_p[j] +
-                                          psi_y[c]);
-        }
-    }
-}
-
-static void cpml_velocity_dispatch_2d(const void *state, int32_t start, int32_t end) {
-    cpml_velocity_2d((const acfdtd2d_scalar *)state, start, end);
-}
-static void cpml_pressure_dispatch_2d(const void *state, int32_t start, int32_t end) {
-    cpml_pressure_2d((const acfdtd2d_scalar *)state, start, end);
-}
-
 /* Prescribed pressure windows, as ac_fdtd.scalar2d._apply_prescribed_pressure: after the volume
  * sources, in insertion order, the node is set to the sample while its window is active. */
 static void apply_prescribed_pressure_scalar_2d(acfdtd2d_scalar *s, int64_t absolute) {
@@ -1779,54 +1716,40 @@ static void apply_prescribed_pressure_scalar_2d(acfdtd2d_scalar *s, int64_t abso
         if (s->window_kind[w] != 1) continue;
         const int64_t offset = absolute - s->window_start[w];
         if (offset < 0 || offset >= s->window_length[w]) continue;
-        s->previous[s->window_target[w]] = s->window_pool[s->window_offset[w] + offset];
+        const int64_t cell = s->window_target[w];
+        s->wave.previous[cell] = s->window_pool[s->window_offset[w] + offset];
+        if (s->wave.has_rigid) zero_if_solid(s->wave.previous, s->wave.p_keep, &cell, 1);
     }
 }
 
-void acfdtd2d_scalar_run(acfdtd2d_scalar *s, int64_t step_offset) {
+void acfdtd2d_scalar_run(acfdtd2d_scalar *s) {
     if (n_threads == 0) acfdtd_set_threads(0);
+    acfdtd_scalar *wave = &s->wave;
 
-    for (int64_t step = 0; step < s->n_steps; step++) {
-        const int64_t absolute = step_offset + step;
+    row_plan plan = {.state = wave, .begin = begin_scalar_row_2d, .finish = finish_scalar_row_2d};
+    plan.team = team_for((int64_t)wave->nx * wave->nz);
+    for (int part = 0; part <= plan.team; part++)
+        plan.starts[part] = open_part_start(wave, part, plan.team);
 
-        /* Save p^{n-1} at the wall cells before the sweep overwrites `previous`. */
-        for (int64_t w = 0; w < s->n_wall; w++) s->wall_scratch[w] = s->previous[s->wall_index[w]];
-
-        dispatch(s, scalar_sweep_2d_dispatch, s->nx);
-        finish_scalar_walls_2d(s);
+    for (int64_t step = 0; step < wave->n_steps; step++) {
+        const int64_t absolute = wave->step_offset + step;
+        run_rows(&plan);
+        /* The rows have zeroed their solids: what is written from here on is zeroed again if it is
+         * in one. */
         update_velocity_faces_2d(s, absolute);
-
-        /* The CPML shell overwrites the scalar update on its cells, after the walls (which never
-         * reach a shell cell) and the driven faces (refused next to the shell), before the
-         * sources: the reference's order. Faces first, then cells, a barrier between. */
-        if (s->n_cpml_regions) {
-            dispatch(s, cpml_velocity_dispatch_2d, s->cpml_velocity_units);
-            dispatch(s, cpml_pressure_dispatch_2d, s->cpml_pressure_units);
-        }
-
-        /* Soft volume sources: the DIFFERENCE S_n - S_{n-1} (the eliminated divergence carries the
-         * previous sample). Written into the new level, matching the reference's order. The rows
-         * are zero-padded past their own length, so the sample before the window's end is read
-         * at absolute == source_length too, exactly as the NumPy code does. */
-        for (int64_t src = 0; src < s->n_sources; src++) {
-            if (absolute <= s->source_length) {
-                const REAL *sig = s->source_signal + src * s->source_length;
-                const REAL now = (absolute < s->source_length) ? sig[absolute] : (REAL)0;
-                const REAL prev = (absolute > 0) ? sig[absolute - 1] : (REAL)0;
-                const REAL delta = now - prev;
-                if (delta != 0) s->previous[s->source_index[src]] += s->src_coef * delta;
-            }
+        inject_sources(wave, absolute);
+        if (wave->has_rigid) {
+            zero_if_solid(wave->previous, wave->p_keep, s->face_cell, s->n_faces);
+            zero_if_solid(wave->previous, wave->p_keep, wave->source_index, wave->n_sources);
         }
         apply_prescribed_pressure_scalar_2d(s, absolute);
 
-        if (s->has_rigid) dispatch(s, zero_scalar_pressure_dispatch_2d, s->nx);
-
         /* Swap so `current` holds the newest level, then record from it. */
-        REAL *swap = s->current;
-        s->current = s->previous;
-        s->previous = swap;
+        REAL *swap = wave->current;
+        wave->current = wave->previous;
+        wave->previous = swap;
 
-        for (int64_t rec = 0; rec < s->n_receivers; rec++)
-            s->recording[rec * s->n_steps + step] = s->current[s->receiver_index[rec]];
+        for (int64_t rec = 0; rec < wave->n_receivers; rec++)
+            wave->recording[rec * wave->n_steps + step] = wave->current[wave->receiver_index[rec]];
     }
 }
