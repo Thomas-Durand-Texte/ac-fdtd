@@ -173,6 +173,23 @@ def test_ctrl_c_keeps_the_results_so_far(call, monkeypatch):
     assert call("results", summary["run_dir"])[0] == 0
 
 
+def test_an_unstable_run(call, monkeypatch):
+    advance = ScalarFDTD.run
+
+    def diverge(self, count):
+        advance(self, count)
+        self.p[...] = float("nan")
+
+    monkeypatch.setattr(ScalarFDTD, "run", diverge)
+    code, out, _ = call("run", _file(SCENE), "--json")
+    content = json.loads(out)
+    assert code == cli.ExitCode.UNFINISHED and not content["ok"]
+    assert content["state"] == "failed" and "not finite" in content["message"]
+    assert content["mics"]["far"]["peak"] is None
+    code, out, _ = call("results", content["run_dir"])
+    assert code == cli.ExitCode.OK and "mic far: not finite" in out
+
+
 def test_a_machine_that_is_busy(call):
     with registry.claim(1):
         code, out, _ = call("run", _file(SCENE), "--json")

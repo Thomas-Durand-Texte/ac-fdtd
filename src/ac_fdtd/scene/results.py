@@ -2,10 +2,11 @@
 
 ::
 
-    scene.json       the scene as given
+    scene.json       the scene as given, but for the names of its files of samples
+    samples/         a copy of these files, which scene.json names: the folder can be run again
     check.json       the report that allowed the run
     status.json      state, step, time left; rewritten about once a second
-    meta.json        version, solver, dx, dt, duration, memory
+    meta.json        version, solver, dx, dt, duration, memory, sha256 of each file of samples
     mics.npz         pressure/<id> and velocity/<id>, with t_pressure and t_velocity
     membranes.npz    <id>/velocity, <id>/force, <id>/driver/<channel>, with t_velocity, t_force
     log.txt
@@ -134,15 +135,20 @@ class Results:
     membranes: Mapping[str, MembraneRecording]
 
     def summary(self) -> dict[str, Any]:
-        """A few numbers for each microphone and membrane, ready for JSON."""
+        """A few numbers for each microphone and membrane, ready for JSON.
+
+        A number is ``None`` when it does not exist: the arrival of a silence, or anything about a
+        record that is not finite, as an unstable run leaves; ``message`` then says what happened.
+        """
         mics = {}
         for name, mic in self.mics.items():
             size = np.abs(mic.values.astype(np.float64))
-            peak = float(size.max(initial=0.0))
+            peak = _peak(size)
             entry: dict[str, Any] = {
                 "quantity": mic.quantity.value,
                 "peak": peak,
-                "rms": float(np.sqrt(np.mean(size**2))) if size.size else 0.0,
+                # Divided by the peak first: the square of a large value may be infinite.
+                "rms": peak * float(np.sqrt(np.mean((size / peak) ** 2))) if peak else peak,
                 # When it first comes within 20 dB of its peak.
                 "arrival_s": float(mic.t[np.argmax(size >= _ARRIVAL * peak)]) if peak else None,
             }
@@ -153,13 +159,14 @@ class Results:
             mics[name] = entry
         membranes = {
             name: {
-                "peak_excursion_m": float(np.abs(membrane.excursion).max(initial=0.0)),
-                "peak_velocity_m_s": float(np.abs(membrane.velocity).max(initial=0.0)),
+                "peak_excursion_m": _peak(membrane.excursion),
+                "peak_velocity_m_s": _peak(membrane.velocity),
             }
             for name, membrane in self.membranes.items()
         }
         return {
             "state": self.status.state.value,
+            "message": self.status.message,
             "step": self.status.step,
             "steps": self.status.steps,
             "mics": mics,
@@ -167,6 +174,18 @@ class Results:
             "run_dir": str(self.run_dir),
             "files": sorted(str(path) for path in self.run_dir.iterdir()),
         }
+
+
+def _peak(values: np.ndarray) -> float | None:
+    peak = float(np.abs(values).max(initial=0.0))
+    return peak if math.isfinite(peak) else None
+
+
+def _read_arrays(path: Path) -> dict[str, np.ndarray]:
+    """The arrays of a file, by name. ``np.load`` takes ``a.npy`` for the array ``a``, so that of a
+    microphone called ``a.npy`` needs its full name in the archive."""
+    with np.load(path, allow_pickle=False) as content:
+        return {name: content[f"{name}.npy"] for name in content.files}
 
 
 def load_results(run_dir: str | Path) -> Results:
@@ -178,25 +197,25 @@ def load_results(run_dir: str | Path) -> Results:
     run_dir = Path(run_dir)
     meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
     mics: dict[str, Recording] = {}
-    with np.load(run_dir / "mics.npz", allow_pickle=False) as content:
-        for key in content.files:
-            kind, _, name = key.partition("/")
-            if name:
-                mics[name] = Recording(Quantity(kind), content[f"t_{kind}"], content[key])
+    content = _read_arrays(run_dir / "mics.npz")
+    for key, values in content.items():
+        kind, _, name = key.partition("/")
+        if name:
+            mics[name] = Recording(Quantity(kind), content[f"t_{kind}"], values)
     membranes = {}
-    with np.load(run_dir / "membranes.npz", allow_pickle=False) as content:
-        names = [key.partition("/")[0] for key in content.files if key.endswith("/velocity")]
-        for name in dict.fromkeys(names):
-            channels = f"{name}/driver/"
-            membranes[name] = MembraneRecording(
-                t_velocity=content["t_velocity"],
-                velocity=content[f"{name}/velocity"],
-                t_force=content["t_force"],
-                force=content[f"{name}/force"],
-                driver={
-                    key.removeprefix(channels): content[key]
-                    for key in content.files
-                    if key.startswith(channels)
-                },
-            )
+    content = _read_arrays(run_dir / "membranes.npz")
+    names = [key.partition("/")[0] for key in content if key.endswith("/velocity")]
+    for name in dict.fromkeys(names):
+        channels = f"{name}/driver/"
+        membranes[name] = MembraneRecording(
+            t_velocity=content["t_velocity"],
+            velocity=content[f"{name}/velocity"],
+            t_force=content["t_force"],
+            force=content[f"{name}/force"],
+            driver={
+                key.removeprefix(channels): values
+                for key, values in content.items()
+                if key.startswith(channels)
+            },
+        )
     return Results(run_dir, read_status(run_dir), meta, mics, membranes)

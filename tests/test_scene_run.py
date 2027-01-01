@@ -1,5 +1,6 @@
 """The run of a scene: the same numbers as the solver by hand, and every way it can end."""
 
+import hashlib
 import json
 import os
 import signal
@@ -172,6 +173,76 @@ def test_a_silent_scene_has_a_summary_too(tmp_path):
     summary = load_results(_run(tmp_path, silent).run_dir).summary()
     json.dumps(summary, allow_nan=False)
     assert summary["mics"]["near"]["arrival_s"] is None is summary["mics"]["near"]["peak_spl_db"]
+
+
+def _with_files(tmp_path):
+    """Two files of one name, one of them played twice."""
+    for folder, value in (("a", 1.0), ("b", 2.0)):
+        (tmp_path / folder).mkdir()
+        np.save(tmp_path / folder / "clap.npy", value * np.hanning(20))
+
+    def source(name, file):
+        signal = {"waveform": "samples", "amplitude_m3_s": 1e-3, "sample_rate_hz": 4000}
+        place = [0.125, 0.125, 0.125]
+        return {"id": name, "position_m": place, "input": {**signal, "samples_file": file}}
+
+    sources = [source("one", "a/clap.npy"), source("two", "b/clap.npy"), source("3", "a/clap.npy")]
+    speaker = json.loads(json.dumps(SCENE["speakers"][0]))
+    speaker["drive"] = {"kind": "velocity", "input": {
+        "waveform": "samples", "amplitude_m_s": 1, "sample_rate_hz": 4000,
+        "samples_file": str(tmp_path / "b" / "clap.npy")}}  # fmt: skip
+    path = tmp_path / "scene.json"
+    path.write_text(json.dumps({**SCENE, "sources": sources, "speakers": [speaker]}))
+    return path
+
+
+def test_the_files_of_samples_are_kept_and_the_folder_runs_again(tmp_path, monkeypatch):
+    scene = _with_files(tmp_path)
+    make = running.make_solver
+
+    def overwrite_first(*arguments):  # someone exports another signal at the worst moment
+        np.save(tmp_path / "a" / "clap.npy", np.zeros(20))
+        return make(*arguments)
+
+    monkeypatch.setattr(running, "make_solver", overwrite_first)
+    first = _run(tmp_path, scene, allow_files=True)
+    assert first.status.state is RunState.DONE
+    results = load_results(first.run_dir)
+    kept = results.meta["samples_sha256"]
+    assert list(kept) == ["samples/1-clap.npy", "samples/2-clap.npy"]
+    for name, value in kept.items():
+        assert hashlib.sha256((first.run_dir / name).read_bytes()).hexdigest() == value
+    np.testing.assert_array_equal(np.load(first.run_dir / "samples/1-clap.npy"), np.hanning(20))
+
+    for folder in "ab":
+        (tmp_path / folder / "clap.npy").unlink()
+    again = load_results(_run(tmp_path, first.run_dir / "scene.json", allow_files=True).run_dir)
+    for name, mic in results.mics.items():
+        assert mic.values.any()
+        np.testing.assert_array_equal(again.mics[name].values, mic.values)
+
+
+def test_a_file_that_goes_away_is_a_failed_run(tmp_path, monkeypatch):
+    scene = _with_files(tmp_path)
+    keep = running._keep_samples
+
+    def too_late(*arguments):
+        (tmp_path / "b" / "clap.npy").unlink()
+        return keep(*arguments)
+
+    monkeypatch.setattr(running, "_keep_samples", too_late)
+    result = _run(tmp_path, scene, allow_files=True)
+    assert result.status.state is RunState.FAILED and "clap.npy" in result.status.message
+
+
+def test_microphones_named_as_files(tmp_path):
+    near, far = SCENE["mics"][1:]
+    mics = [{**near, "id": "a"}, {**far, "id": "a.npy"}]
+    got = load_results(_run(tmp_path, {**SCENE, "mics": mics}).run_dir)
+    usual = load_results(_run(tmp_path).run_dir)
+    assert list(got.mics) == ["a", "a.npy"]
+    np.testing.assert_array_equal(got.mics["a"].values, usual.mics["near"].values)
+    np.testing.assert_array_equal(got.mics["a.npy"].values, usual.mics["far"].values)
 
 
 def test_the_same_scene_twice_has_two_folders(tmp_path):
@@ -357,7 +428,12 @@ def test_an_unstable_run_is_not_done(tmp_path, monkeypatch):
     _broken(monkeypatch, 1e308)
     with np.errstate(all="ignore"):
         result = _run(tmp_path)
+        summary = load_results(result.run_dir).summary()
     assert result.status.state is RunState.FAILED
+    json.dumps(summary, allow_nan=False)
+    assert "unstable" in summary["message"]
+    near = summary["mics"]["near"]
+    assert near["peak"] is near["rms"] is near["arrival_s"] is near["peak_spl_db"] is None
 
 
 # -- followed from outside -------------------------------------------------------------------------

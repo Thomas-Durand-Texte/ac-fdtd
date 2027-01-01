@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import signal
 import subprocess
 import threading
@@ -20,7 +21,7 @@ import traceback
 import zipfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib import metadata
 from pathlib import Path
@@ -47,7 +48,7 @@ from .checks import (
 )
 from .machine import GB, MachineLimits, MachineState, load_limits, process_bytes, read_machine
 from .results import RunState, RunStatus, write_json, write_status
-from .schema import Backend, Quantity, Samples, Scene, SceneError, Scheme, load_scene
+from .schema import Backend, Input, Quantity, Samples, Scene, SceneError, Scheme, load_scene
 from .signals import sample_input
 
 __all__ = ["RunRefused", "RunResult", "run"]
@@ -267,6 +268,7 @@ class _Job:
         self.steps = self.estimate.steps
         self.step = 0
         self.peak_bytes = 0
+        self.samples: dict[str, str] = {}
         self.start = time.monotonic()
 
     def log(self, text: str) -> None:
@@ -295,6 +297,9 @@ class _Job:
 
         solver = None
         try:
+            self.scene, document, self.samples = _keep_samples(self.scene, self.folder)
+            if self.samples:
+                write_json(self.folder / "scene.json", document)
             solver, _ = make_solver(self.scene, self.estimate)
             e = self.estimate
             self.log(f"{self.scene.scheme} in {e.backend}, {e.shape} cells, {self.steps} steps")
@@ -388,7 +393,7 @@ class _Job:
                 "steps_done": self.step,
                 "wall_time_s": round(time.monotonic() - self.start, 3),
                 "peak_memory_bytes": self.peak_bytes,
-                "samples_sha256": _samples_hashes(self.scene),
+                "samples_sha256": self.samples,
             },
         )
 
@@ -401,12 +406,45 @@ def _write_arrays(path: Path, arrays: Mapping[str, np.ndarray]) -> None:
                 np.lib.format.write_array(member, np.asarray(array), allow_pickle=False)
 
 
-def _samples_hashes(scene: Scene) -> dict[str, str]:
-    """The content of the files of samples, which the hash of the scene leaves out."""
-    inputs = [source.input for source in scene.sources]
-    inputs += [speaker.drive.input for speaker in scene.speakers if speaker.drive.input]
-    files = {signal.file for signal in inputs if isinstance(signal, Samples) and signal.file}
-    return {file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in sorted(files)}
+def _keep_samples(scene: Scene, folder: Path) -> tuple[Scene, Any, dict[str, str]]:
+    """Copy the files of samples into the folder of the run, before anything reads them.
+
+    Returns:
+        The scene that reads the copies, its JSON with their names, and the sha256 of each one. So
+        what is kept is what is played, even if the original changes during the run.
+    """
+    document = json.loads(scene.canonical_json)
+    names: dict[Path, str] = {}
+    hashes: dict[str, str] = {}
+
+    def keep(signal: Input | None, given: Any) -> Input | None:
+        if not isinstance(signal, Samples) or signal.file is None:
+            return signal
+        if signal.file not in names:
+            # Numbered: two folders may each have a file of that name.
+            name = f"samples/{len(names) + 1}-{signal.file.name}"
+            (folder / "samples").mkdir(exist_ok=True)
+            shutil.copyfile(signal.file, folder / name)
+            with (folder / name).open("rb") as copy:
+                hashes[name] = hashlib.file_digest(copy, "sha256").hexdigest()
+            names[signal.file] = name
+        given["samples_file"] = names[signal.file]
+        return replace(signal, file=(folder / names[signal.file]).resolve())
+
+    sources = tuple(
+        replace(source, input=keep(source.input, given["input"]))
+        for source, given in zip(scene.sources, document.get("sources", ()), strict=True)
+    )
+    speakers = tuple(
+        replace(
+            speaker,
+            drive=replace(
+                speaker.drive, input=keep(speaker.drive.input, given["drive"].get("input"))
+            ),
+        )
+        for speaker, given in zip(scene.speakers, document.get("speakers", ()), strict=True)
+    )
+    return replace(scene, sources=sources, speakers=speakers), document, hashes
 
 
 def _version() -> dict[str, str | None]:

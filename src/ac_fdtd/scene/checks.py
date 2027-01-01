@@ -38,7 +38,6 @@ from .schema import (
     GaussianPulse,
     LogSweep,
     Quantity,
-    Samples,
     Scene,
     SceneError,
     Scheme,
@@ -46,7 +45,7 @@ from .schema import (
     Speaker,
     load_scene,
 )
-from .signals import sample_input
+from .signals import input_end, sample_input
 
 __all__ = [
     "CheckReport",
@@ -92,6 +91,7 @@ class Code(StrEnum):
     NO_LOSS = "W_NO_LOSS"
     NO_EFFECT = "W_NO_EFFECT"
     AREA = "W_AREA"
+    CUT = "W_CUT"
 
 
 @dataclass(frozen=True)
@@ -451,10 +451,13 @@ def _warn_physics(scene: Scene, dx: float, found: _Findings) -> None:
 
 
 def _check_signals(scene: Scene, plan: cost.Plan, found: _Findings) -> None:
-    """The highest frequency of each waveform, and files of samples."""
+    """The highest frequency of each waveform, its end, and files of samples."""
+    duration = plan.steps * plan.dt
     inputs = [(f"sources[{i}].input", s.input) for i, s in enumerate(scene.sources)]
     inputs += [(f"speakers[{i}].drive.input", s.drive.input) for i, s in enumerate(scene.speakers)]
     for path, signal in inputs:
+        if signal is None:  # a driver with no voltage
+            continue
         highest = 0.0
         if isinstance(signal, Sine):
             highest = signal.frequency_hz
@@ -462,11 +465,19 @@ def _check_signals(scene: Scene, plan: cost.Plan, found: _Findings) -> None:
             highest = signal.f_max_hz
         elif isinstance(signal, LogSweep):
             highest = max(signal.f_start_hz, signal.f_end_hz)
-        elif isinstance(signal, Samples) and signal.file is not None:
-            try:
-                sample_input(signal, np.zeros(1))
-            except ValueError as error:
-                found.add(Code.SIGNAL, f"{path}.samples_file", str(error), "give another file")
+        try:
+            end = input_end(signal)
+        except ValueError as error:
+            found.add(Code.SIGNAL, f"{path}.samples_file", str(error), "give another file")
+            continue
+        # A step of margin: the run has whole steps, and the signal its own sampling.
+        if end is not None and end > duration + plan.dt:
+            found.add(
+                Code.CUT,
+                path,
+                f"it lasts {end:.4g} s and the run {duration:.4g} s: its end is not played",
+                "raise run.duration_s, and leave time for the sound to travel and decay",
+            )
         if highest > scene.grid.f_max_hz * (1.0 + 1e-9):
             found.add(
                 Code.RESOLUTION,

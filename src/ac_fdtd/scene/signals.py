@@ -9,10 +9,13 @@ import numpy as np
 
 from .schema import GaussianPulse, Input, LogSweep, Samples, Sine
 
-__all__ = ["load_samples", "sample_input"]
+__all__ = ["input_end", "load_samples", "sample_input"]
 
 #: Largest file of samples read, in bytes.
 MAX_FILE_BYTES = 64 * 2**20
+
+#: A pulse is over when it is below this part of its peak.
+_PULSE_END = 1e-3
 
 
 def load_samples(file: Path) -> np.ndarray:
@@ -39,6 +42,30 @@ def load_samples(file: Path) -> np.ndarray:
     return samples
 
 
+def _pulse_width(signal: GaussianPulse) -> float:
+    """In seconds. As ac_fdtd.sources.gaussian_pulse: 40 dB down at f_max, centred at 4 widths."""
+    return math.sqrt(math.log(100.0)) / (math.pi * signal.f_max_hz)
+
+
+def input_end(signal: Input) -> float | None:
+    """When the signal is over, in seconds; ``None`` for a sine, which never is.
+
+    Zeros at the end of the samples do not count.
+
+    Raises:
+        ValueError: As :func:`load_samples`.
+    """
+    if isinstance(signal, Sine):
+        return None
+    if isinstance(signal, GaussianPulse):
+        return (4.0 + math.sqrt(-math.log(_PULSE_END))) * _pulse_width(signal)
+    if isinstance(signal, LogSweep):
+        return signal.duration_s
+    samples = signal.samples if signal.file is None else load_samples(signal.file)
+    heard = np.flatnonzero(samples)
+    return float(heard[-1]) / signal.sample_rate_hz if heard.size else 0.0
+
+
 def sample_input(signal: Input, instants: np.ndarray) -> np.ndarray:
     """The signal at some instants in seconds. It starts at 0 and is zero before.
 
@@ -48,8 +75,7 @@ def sample_input(signal: Input, instants: np.ndarray) -> np.ndarray:
     if isinstance(signal, Sine):
         values = np.sin(2.0 * math.pi * signal.frequency_hz * t)
     elif isinstance(signal, GaussianPulse):
-        # As ac_fdtd.sources.gaussian_pulse: 40 dB down at f_max, centred 4 widths after 0.
-        width = math.sqrt(math.log(100.0)) / (math.pi * signal.f_max_hz)
+        width = _pulse_width(signal)
         values = np.exp(-(((t - 4.0 * width) / width) ** 2))
     elif isinstance(signal, LogSweep):
         # The phase is the integral of f_start * (f_end / f_start) ** (t / duration).

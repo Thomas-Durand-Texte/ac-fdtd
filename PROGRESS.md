@@ -1063,6 +1063,19 @@ The report has the volume of the air inside, asked and built, and takes the hole
 An object that ends at the edge of the domain asked reaches the edge of the one built. Half a cell of the
 domain is rounded down for that. A point on the far edge of an open domain is in its last cell and no longer in the layer.
 
+### Scenes that keep what they played
+
+Five findings of the review in the scenes. The files of samples are copied into the folder of the run before
+anything reads them, and its `scene.json` names the copies: what is kept is what was played, and the folder can be run
+again. They were hashed at the end of the run, by bare name, so a file changed meanwhile, or two of the same
+name, gave a false record. The results of an unstable run are `null` in the JSON, which stopped the command
+before. Two microphones called `a` and `a.npy` no longer read the same record. A signal that lasts longer than
+the run is a warning.
+
+The estimate of the time has a fixed cost per step, nearly all of it on a small grid: 50,000 steps of 8,000 cells
+took 7 to 11 s where 0.1 was announced. The figures come from runs already made on the development machine, with
+others running beside them: an order of magnitude, as before.
+
 ### Next
 
 Membranes in the front end.

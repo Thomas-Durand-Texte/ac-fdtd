@@ -113,7 +113,12 @@ def _text_of_status(status: RunStatus) -> str:
 
 def _text_of_summary(summary: dict[str, Any]) -> str:
     lines = [f"{summary['state']}: step {summary['step']:,} of {summary['steps']:,}"]
+    if summary["message"]:
+        lines.append(summary["message"])
     for name, mic in summary["mics"].items():
+        if mic["peak"] is None:
+            lines.append(f"mic {name}: not finite")
+            continue
         unit = "Pa" if mic["quantity"] == Quantity.PRESSURE else "m/s"
         line = f"mic {name}: peak {mic['peak']:.3g} {unit}"
         if mic.get("peak_spl_db") is not None:
@@ -123,6 +128,9 @@ def _text_of_summary(summary: dict[str, Any]) -> str:
             line += f", arrives at {mic['arrival_s'] * 1e3:.2f} ms"
         lines.append(line)
     for name, speaker in summary["speakers"].items():
+        if None in speaker.values():
+            lines.append(f"speaker {name}: not finite")
+            continue
         lines.append(
             f"speaker {name}: peak excursion {speaker['peak_excursion_m'] * 1e3:.3g} mm, "
             f"peak velocity {speaker['peak_velocity_m_s']:.3g} m/s"

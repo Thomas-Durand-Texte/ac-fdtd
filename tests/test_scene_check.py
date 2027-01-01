@@ -479,6 +479,41 @@ def test_files_of_samples(tmp_path):
             assert report.errors[0].path == "sources[0].input.samples_file"
 
 
+def _cut(duration, **fields):
+    """The warning about a signal longer than the run, or None."""
+    given = {"amplitude_m3_s": 1e-3, **fields}
+    source = {"id": "s", "position_m": [0, 0, 0], "input": given}
+    report = _check(_with(ROOM, sources=[source], run__duration_s=duration))
+    assert report.ok
+    found = [warning for warning in report.warnings if warning.code is Code.CUT]
+    assert len(found) <= 1
+    return found[0] if found else None
+
+
+def test_a_signal_longer_than_the_run_is_a_warning():
+    sweep = {"waveform": "log_sweep", "f_start_hz": 50, "f_end_hz": 200, "duration_s": 0.02}
+    warning = _cut(0.015, **sweep)
+    assert warning.path == "sources[0].input" and "0.02 s" in warning.message
+    assert _cut(0.02, **sweep) is None and _cut(0.03, **sweep) is None
+    # Samples end at the last that is not zero.
+    samples = {"waveform": "samples", "sample_rate_hz": 1000, "samples": [0, 1] * 10 + [0] * 50}
+    assert _cut(0.015, **samples) is not None and _cut(0.02, **samples) is None
+    assert _cut(0.01, **samples | {"samples": [0] * 50}) is None
+    # A pulse is over well after its centre, and a sine never.
+    pulse = {"waveform": "gaussian_pulse", "f_max_hz": 200}
+    centre = 4.0 * math.sqrt(math.log(100.0)) / (math.pi * 200)
+    assert _cut(1.5 * centre, **pulse) is not None and _cut(1.7 * centre, **pulse) is None
+    assert _cut(0.001, waveform="sine", frequency_hz=100) is None
+
+
+def test_the_time_of_a_small_grid_is_that_of_its_steps():
+    """Runs of 8,000 cells took 138 to 224 us a step, in C."""
+    scene = load_scene(_with(ROOM, backend="numpy"))
+    small = dataclasses.replace(cost.plan_run(scene, 0.05, Backend.C), steps=50_000)
+    assert small.grid.n_cells < 50_000
+    assert 5.0 < cost.run_time(scene, small) < 15.0
+
+
 # -- drivers ---------------------------------------------------------------------------------------
 
 DRIVEN = _with(

@@ -74,8 +74,17 @@ _SPEED = {
 #: An open layer makes a run that many times slower. NumPy works on the whole grid; C only
 #: on the cells of the layer, but a small grid has many of these.
 _LAYER_SLOWDOWN = {Backend.NUMPY: 5.0, Backend.C: 1.5}
+#: What a step takes however small the grid: NumPy calls, or waking and joining the threads of C.
+#: It is nearly all the time of a small grid: in runs of 50,000 steps and 8,000 cells, a step of
+#: the pressure-only C took 140 to 220 us, for 3 us of cells. The others are rougher.
+_STEP_SECONDS = {
+    (Scheme.PRESSURE_ONLY, Backend.NUMPY): 100e-6,
+    (Scheme.PRESSURE_ONLY, Backend.C): 150e-6,
+    (Scheme.PRESSURE_VELOCITY, Backend.NUMPY): 100e-6,
+    (Scheme.PRESSURE_VELOCITY, Backend.C): 300e-6,
+}
 #: A driver in Python and its coupling, for each membrane and step.
-_MEMBRANE_SECONDS = 50e-6
+_MEMBRANE_SECONDS = 100e-6
 
 
 @dataclass(frozen=True)
@@ -210,7 +219,8 @@ def arrays_bytes(scene: Scene, plan: Plan) -> int:
 
 def run_time(scene: Scene, plan: Plan) -> float:
     """Seconds, to a factor of a few."""
-    speed = 1e9 * _SPEED[scene.scheme, plan.backend]
+    solver = scene.scheme, plan.backend
+    step = _STEP_SECONDS[solver] + plan.grid.n_cells / (1e9 * _SPEED[solver])
     if scene.domain.boundary is Boundary.OPEN:
-        speed /= _LAYER_SLOWDOWN[plan.backend]
-    return plan.steps * (plan.grid.n_cells / speed + _MEMBRANE_SECONDS * len(scene.speakers))
+        step *= _LAYER_SLOWDOWN[plan.backend]
+    return plan.steps * (step + _MEMBRANE_SECONDS * len(scene.speakers))
