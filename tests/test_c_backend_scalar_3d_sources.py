@@ -113,8 +113,6 @@ def test_empty_recordings_have_the_reference_shape():
     compiled.run(5)  # running without receivers records nothing
     assert compiled.recorded_pressure.shape == (0, 0)
     assert compiled.recorded_velocity.shape == (0, 0)
-    _both(reference, compiled, "add_pressure_receiver", INTERIOR)
-    _both(reference, compiled, "add_velocity_receiver", INTERIOR, 1)
     other = c_backend.CScalarFDTD(GRID, walls=ASYMMETRIC)
     other.add_pressure_receiver(INTERIOR)
     other.add_velocity_receiver(INTERIOR, 1)

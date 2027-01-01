@@ -148,6 +148,7 @@ def test_one_step_is_the_three_level_wall_relation_with_summed_face_coefficients
     rng = np.random.default_rng(5)
     p = rng.standard_normal(GRID.shape) * ~solid
     p_old = rng.standard_normal(GRID.shape) * ~solid
+    solver.step()  # in silence: the first step has another relation at the walls
     solver.p[:] = p
     solver.p_old[:] = p_old
 
@@ -183,6 +184,7 @@ def test_energy_follows_the_dissipation_identity_and_never_grows(value):
     lam2 = (solver.medium.sound_speed * solver.dt / DX) ** 2
     a = s * _summed_neighbour_admittance(solid, xi)
 
+    solver.step()  # the identity links two steps that have both solved the wall condition
     initial = _energy(solver.p, solver.p_old, solid, lam2)
     assert initial > 0.0
     energy = initial

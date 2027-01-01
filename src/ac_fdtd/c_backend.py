@@ -51,6 +51,7 @@ from .grid2d import Grid2D, max_stable_time_step_2d
 from .medium import AIR, Medium
 from .membrane import MembraneDriver, MembraneFaces, MembraneRecord, membrane_force
 from .scheme import AcousticFDTD
+from .three_level import refuse_after_start, source_increments
 
 __all__ = [
     "CAcousticFDTD",
@@ -353,6 +354,7 @@ def _scalar_structure(dtype: np.dtype) -> type[ctypes.Structure]:
             ("wall_a", ctypes.POINTER(real)),
             ("wall_scratch", ctypes.POINTER(real)),
             ("step_offset", ctypes.c_int64),
+            ("at_start", ctypes.c_int32),
             ("src_coef", real),
             ("n_sources", ctypes.c_int64),
             ("source_index", ctypes.POINTER(ctypes.c_int64)),
@@ -365,6 +367,7 @@ def _scalar_structure(dtype: np.dtype) -> type[ctypes.Structure]:
             ("n_velocity", ctypes.c_int64),
             ("velocity_cell", ctypes.POINTER(ctypes.c_int64)),
             ("velocity_lower", ctypes.POINTER(ctypes.c_int64)),
+            ("velocity_stored", ctypes.c_void_p),
             ("velocity_difference", ctypes.POINTER(real)),
             ("x_open", _MASK_POINTER),
             ("y_open", _MASK_POINTER),
@@ -432,6 +435,7 @@ def _scalar_structure_2d(dtype: np.dtype) -> type[ctypes.Structure]:
             ("window_length", index_pointer),
             ("window_offset", index_pointer),
             ("window_pool", pointer),
+            ("window_added", pointer),
         ]
 
     return ScalarState2D
@@ -1302,6 +1306,8 @@ class CScalarFDTD(_MembraneHost):
         self._velocity_probes: list[tuple[int, int]] = []
         self._velocity_faces: list[tuple[int, int]] = []  # (axis, flat face index) of each
         self._velocity_running = np.zeros(0)
+        # The address of the velocity of each face of the shell, 0 for the others.
+        self._velocity_stored = np.zeros(0, dtype=np.uintp)
         self._velocity_recordings: list[np.ndarray] = []
 
     @property
@@ -1431,7 +1437,10 @@ class CScalarFDTD(_MembraneHost):
     def add_volume_source(self, point: tuple[float, float, float], signal: np.ndarray) -> None:
         """A soft source on the simulation's clock: sample ``k`` belongs to global step ``k``."""
         cell = self.grid.cell_index(point)
-        self._sources.append((self._flat(cell), _signal(signal, self.dtype)))
+        flat = self._flat(cell)
+        in_shell = bool(self._in_shell(np.array([flat]))[0])
+        increments = source_increments(_signal(signal, self.dtype), self.step_index, in_shell)
+        self._sources.append((flat, increments))
 
     def add_membrane(self, faces: MembraneFaces, driver: MembraneDriver) -> int:
         """As :meth:`ac_fdtd.scalar.ScalarFDTD.add_membrane`, with the same refusals, above all
@@ -1472,7 +1481,8 @@ class CScalarFDTD(_MembraneHost):
     def add_velocity_receiver(self, point: tuple[float, float, float], axis: int) -> int:
         """``v^{n-1/2}`` on the lower face of ``point`` along ``axis``, rebuilt from the two cells
         as :meth:`ac_fdtd.scalar.ScalarFDTD.add_velocity_receiver` does; zero on a lower
-        wall and on a face of a solid cell, and the membrane's own velocity on its faces."""
+        wall and on a face of a solid cell, the membrane's own velocity on its faces, and the
+        stored one on a face of the absorbing shell. Anywhere else, before the first step only."""
         cell = self.grid.cell_index(point)
         lower = -1  # the kernel records 0 for it
         if cell[axis] > 0:
@@ -1481,11 +1491,28 @@ class CScalarFDTD(_MembraneHost):
             rigid = self._rigid_cells
             if rigid is None or not (rigid[cell] or rigid[tuple(below)]):
                 lower = self._flat(tuple(below))
-        self._velocity_probes.append((self._flat(cell), lower))
         face = int(np.ravel_multi_index(cell, self.grid.velocity_shape(axis)))
+        stored = self._stored_velocity(cell, axis) if lower >= 0 else 0
+        if not (stored or (axis, face) in self._membrane_of_face):
+            refuse_after_start(self.step_index, "add a velocity receiver")
+        self._velocity_probes.append((self._flat(cell), lower))
+        self._velocity_stored = np.append(self._velocity_stored, np.uintp(stored))
         self._velocity_faces.append((axis, face))
         self._velocity_running = np.append(self._velocity_running, 0.0)
         return len(self._velocity_probes) - 1
+
+    def _stored_velocity(self, cell: tuple[int, int, int], axis: int) -> int:
+        """The address of the velocity of the face below ``cell``, if it is one of the shell, or 0.
+
+        Two boxes may store the same face: they hold the same value.
+        """
+        for row in self._cpml_region.reshape(-1, _CPML_COLUMNS_3D):
+            low, high = row[0:6:2], row[1:6:2] + (np.arange(3) == axis)
+            if np.all(cell >= low) and np.all(cell < high):
+                place = np.ravel_multi_index(tuple(cell - low), tuple(high - low))
+                pool = self._cpml_fields[2 * axis]  # velocities and their memories alternate
+                return pool.ctypes.data + int(row[7 + axis] + place) * pool.itemsize
+        return 0
 
     @property
     def recorded_pressure(self) -> np.ndarray:
@@ -1514,6 +1541,7 @@ class CScalarFDTD(_MembraneHost):
 
     def set_initial_pressure(self, field: np.ndarray) -> None:
         """Start from a given pressure at rest — both levels equal, so the velocity is zero."""
+        refuse_after_start(self.step_index, "set the initial pressure")
         for buffer in self._buffers:
             buffer[:] = field
 
@@ -1571,6 +1599,7 @@ class CScalarFDTD(_MembraneHost):
             n_velocity=len(self._velocity_probes),
             velocity_cell=velocity_cell.ctypes.data_as(index_pointer),
             velocity_lower=velocity_lower.ctypes.data_as(index_pointer),
+            velocity_stored=self._velocity_stored.ctypes.data,
             velocity_difference=velocity_difference.ctypes.data_as(real_pointer),
             x_open=self._open[0].ctypes.data_as(_MASK_POINTER),
             y_open=self._open[1].ctypes.data_as(_MASK_POINTER),
@@ -1622,7 +1651,8 @@ class CScalarFDTD(_MembraneHost):
         ``[v, -c d_0, -c d_1, ...]`` without its last element, which is the new running value.
         ``cumsum`` adds strictly left to right in fp64, and ``v - x`` equals ``v + (-x)`` exactly,
         so this is the reference's sequence of roundings. A probe on a lower wall has ``d = 0``
-        and stays at zero, and so does one on a membrane, whose row is then its ``u^{n-1/2}``.
+        and stays at zero, and so does one on a membrane, whose row is then its ``u^{n-1/2}``. On a
+        face of the shell the kernel has recorded the velocity itself.
         """
         n_steps = difference.shape[1]
         terms = np.empty((difference.shape[0], n_steps + 1))
@@ -1630,6 +1660,9 @@ class CScalarFDTD(_MembraneHost):
         terms[:, 1:] = -(self._vel_coef * difference.astype(np.float64))
         sums = np.cumsum(terms, axis=1)
         for row, face in enumerate(self._velocity_faces):
+            if self._velocity_stored[row]:
+                sums[row, :n_steps] = difference[row]
+                continue
             number = self._membrane_of_face.get(face)
             if number is not None:
                 faces, _, samples = self._membranes[number]
@@ -1749,8 +1782,11 @@ class CScalarFDTD2D:
         self._recordings: list[np.ndarray] = []
 
         # Prescribed sources, in insertion order: (kind, target, start, samples). kind 0 drives a
-        # face (target = face index), kind 1 holds a pressure node (target = flat cell index).
+        # face (target = face index), kind 1 holds a pressure node (target = flat cell index), kind
+        # 2 one of the shell.
         self._windows: list[tuple[int, int, int, np.ndarray]] = []
+        # What holding each node has added to its last value: see ac_fdtd.three_level.
+        self._window_added = np.zeros(0, dtype=self.dtype)
         # Driven faces, one entry per (axis, cell), in creation order. The stored velocity values
         # persist across run calls; the rest is fixed geometry, fixed when the face is created.
         self._face_index: dict[tuple[int, tuple[int, int]], int] = {}
@@ -1828,11 +1864,15 @@ class CScalarFDTD2D:
 
     def set_initial_pressure(self, field: np.ndarray) -> None:
         """Start from a given pressure at rest — both levels equal, so the velocity is zero."""
+        refuse_after_start(self.step_index, "set the initial pressure")
         for buffer in self._buffers:
             buffer[:] = field
 
     def add_volume_source(self, point: tuple[float, float], signal: np.ndarray) -> None:
-        self._sources.append((self.grid.cell_index(point), _signal(signal, self.dtype)))
+        cell = self.grid.cell_index(point)
+        samples = _signal(signal, self.dtype)
+        increments = source_increments(samples, self.step_index, self._in_shell(cell))
+        self._sources.append((cell, increments))
 
     def add_prescribed_source(
         self,
@@ -1856,7 +1896,9 @@ class CScalarFDTD2D:
         if kind == "pressure":
             if axis is not None:
                 raise ValueError("axis is meaningless for a pressure source; leave it None")
-            self._windows.append((1, cell[0] * self.grid.ny + cell[1], start, samples))
+            self._add_window(
+                2 if self._in_shell(cell) else 1, cell[0] * self.grid.ny + cell[1], start, samples
+            )
         elif kind == "velocity":
             if axis not in (0, 1):
                 raise ValueError(f"velocity source needs axis in (0, 1), got {axis!r}")
@@ -1868,9 +1910,13 @@ class CScalarFDTD2D:
                         "a velocity source on a face bordering the absorbing shell is not "
                         "supported (no reference has a CPML plus a driven face)"
                     )
-            self._windows.append((0, self._face(axis, cell), start, samples))
+            self._add_window(0, self._face(axis, cell), start, samples)
         else:
             raise ValueError(f"kind must be 'pressure' or 'velocity', got {kind!r}")
+
+    def _add_window(self, kind: int, target: int, start: int, samples: np.ndarray) -> None:
+        self._windows.append((kind, target, start, samples))
+        self._window_added = np.append(self._window_added, self.dtype.type(0.0))
 
     def _face(self, axis: int, cell: tuple[int, int]) -> int:
         """The index of the driven face on the lower side of ``cell``, created at rest on first use.
@@ -2086,6 +2132,7 @@ class CScalarFDTD2D:
             window_length=window_length.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
             window_offset=window_offset.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
             window_pool=window_pool.ctypes.data_as(ctypes.POINTER(real)),
+            window_added=self._window_added.ctypes.data_as(ctypes.POINTER(real)),
         )
         self._library.acfdtd2d_scalar_run(ctypes.byref(state))
         self._face_value = face_value

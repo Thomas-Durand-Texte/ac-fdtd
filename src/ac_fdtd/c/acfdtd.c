@@ -282,11 +282,12 @@ typedef struct {
     const REAL *wall_a;
     REAL *wall_scratch;
 
-    /* Soft volume sources, as ac_fdtd.scalar.ScalarFDTD._inject_sources: each adds
-     * src_coef * (S[n] - S[n-1]) to its cell of the new level, after the wall solve, in insertion
-     * order. The signals are concatenated in `source_pool`; source r owns
+    /* Soft volume sources, as ac_fdtd.scalar.ScalarFDTD._inject_sources: each adds src_coef times
+     * its increment to its cell of the new level, after the wall solve, in insertion order. The
+     * increments (ac_fdtd.three_level) are concatenated in `source_pool`; source r owns
      * [source_offset[r], source_offset[r] + source_length[r]), indexed by the global step. */
     int64_t step_offset; /* the global step index of this chunk's first step */
+    int32_t at_start;    /* set by the loop: this step is the first of all */
     REAL src_coef;       /* rho c^2 dt */
     int64_t n_sources;
     const int64_t *source_index;
@@ -302,10 +303,12 @@ typedef struct {
     /* Velocity receivers: only the face difference p[cell] - p[cell - e_axis] of the current level,
      * taken before each step's update (rows of n_steps). The running sum the reference keeps in
      * fp64 is done by the caller, per chunk; a probe on a lower wall or on a face of a solid has
-     * velocity_lower = -1 and records 0, its face being closed. */
+     * velocity_lower = -1 and records 0, its face being closed. On a face of the shell,
+     * velocity_stored points to its velocity, which is recorded instead; NULL elsewhere. */
     int64_t n_velocity;
     const int64_t *velocity_cell;
     const int64_t *velocity_lower;
+    const REAL *const *velocity_stored;
     REAL *velocity_difference;
 
     /* Rigid obstacles, as ac_fdtd.scalar.ScalarFDTD: a face is open (factor 1) iff neither of its
@@ -560,8 +563,10 @@ static void finish_scalar_walls(const acfdtd_scalar *s, int64_t start, int64_t e
         const int32_t k = (int32_t)(index % s->nz);
         const REAL a = s->wall_a[w];
         const REAL lap = neumann_laplacian(s, s->current + index, i, j, k);
-        s->previous[index] =
-            ((2 * s->current[index] - (1 - a) * s->wall_scratch[w]) + scale * lap) / (1 + a);
+        const REAL now = s->current[index], before = s->wall_scratch[w];
+        /* At the start no step has solved the wall condition yet: before - now is the flow alone. */
+        const REAL known = s->at_start ? (1 - a) * now - (before - now) : 2 * now - (1 - a) * before;
+        s->previous[index] = (known + scale * lap) / (1 + a);
     }
 }
 
@@ -1223,17 +1228,12 @@ void acfdtd_run(acfdtd *s, int64_t step_offset, int64_t first, int64_t last) {
     end_run();
 }
 
-/* Soft sources after the wall solve, so a source on a wall cell is not divided by 1 + a. The
- * difference is formed in REAL first, as the reference forms it in its dtype, and a zero difference
- * is skipped as it skips it. One step past the end injects -S[-1]. */
+/* Soft sources after the wall solve, so a source on a wall cell is not divided by 1 + a. A
+ * zero increment is skipped, as the reference skips it. */
 static void inject_sources(const acfdtd_scalar *s, int64_t absolute) {
     for (int64_t src = 0; src < s->n_sources; src++) {
-        const int64_t length = s->source_length[src];
-        if (absolute > length) continue;
-        const REAL *sig = s->source_pool + s->source_offset[src];
-        const REAL now = (absolute < length) ? sig[absolute] : (REAL)0;
-        const REAL prev = (absolute > 0) ? sig[absolute - 1] : (REAL)0;
-        const REAL delta = now - prev;
+        if (absolute >= s->source_length[src]) continue;
+        const REAL delta = s->source_pool[s->source_offset[src] + absolute];
         if (delta != 0) s->previous[s->source_index[src]] += s->src_coef * delta;
     }
 }
@@ -1245,12 +1245,17 @@ void acfdtd_scalar_run(acfdtd_scalar *s, int64_t first, int64_t last) {
 
     for (int64_t step = first; step < last; step++) {
         const int64_t absolute = s->step_offset + step;
+        s->at_start = absolute == 0;
 
         /* Velocity probes read p^n, before the update replaces anything. */
         for (int64_t r = 0; r < s->n_velocity; r++) {
             const int64_t lower = s->velocity_lower[r];
-            s->velocity_difference[r * s->n_steps + step] =
-                (lower >= 0) ? s->current[s->velocity_cell[r]] - s->current[lower] : (REAL)0;
+            REAL value = 0;
+            if (s->velocity_stored[r])
+                value = *s->velocity_stored[r];
+            else if (lower >= 0)
+                value = s->current[s->velocity_cell[r]] - s->current[lower];
+            s->velocity_difference[r * s->n_steps + step] = value;
         }
 
         /* The faces of the shell are written before the cells that read them, and its cells are the
@@ -1588,8 +1593,9 @@ typedef struct {
     /* Driven velocity faces and prescribed windows, as ac_fdtd.scalar2d keeps them. A face is the
      * lower face of one cell: face_lower is -1 on a wall line. face_value holds v^{n-1/2} per face
      * and is read on entry and written every step; face_drive / face_driven are per-step scratch.
-     * A window is either a velocity window (kind 0, target = face) or a pressure window (kind 1,
-     * target = flat cell); window values live in window_pool at window_offset. Windows are listed
+     * A window is either a velocity window (kind 0, target = face) or a pressure window (target =
+     * flat cell; kind 1, or 2 in the shell). window_added is what holding a cell has added to its last
+     * value, which the next step takes away: kept across calls, and zero in the shell. Window values live in window_pool at window_offset. Windows are listed
      * in insertion order, which is the order the later-added-wins rule needs. */
     int64_t n_faces;
     const int64_t *face_cell;
@@ -1608,6 +1614,7 @@ typedef struct {
     const int64_t *window_length;
     const int64_t *window_offset;
     const REAL *window_pool;
+    REAL *window_added;
 } acfdtd2d_scalar;
 
 size_t acfdtd2d_scalar_struct_size(void) { return sizeof(acfdtd2d_scalar); }
@@ -1756,17 +1763,24 @@ static void update_velocity_faces_2d(acfdtd2d_scalar *s, int64_t absolute) {
     }
 }
 
-/* Prescribed pressure windows, as ac_fdtd.scalar2d._apply_prescribed_pressure: after the volume
- * sources, in insertion order, the node is set to the sample while its window is active. */
+/* Prescribed pressure windows, as release and hold of ac_fdtd.three_level: after the volume sources,
+ * in insertion order, the node is set to the sample while its window is active. */
 static void apply_prescribed_pressure_scalar_2d(acfdtd2d_scalar *s, int64_t absolute) {
+    REAL *p = s->wave.previous;
+    for (int64_t w = 0; w < s->n_windows; w++)
+        if (s->window_kind[w] != 0) p[s->window_target[w]] -= s->window_added[w];
     for (int64_t w = 0; w < s->n_windows; w++) {
-        if (s->window_kind[w] != 1) continue;
-        const int64_t offset = absolute - s->window_start[w];
-        if (offset < 0 || offset >= s->window_length[w]) continue;
+        if (s->window_kind[w] == 0) continue;
         const int64_t cell = s->window_target[w];
-        s->wave.previous[cell] = s->window_pool[s->window_offset[w] + offset];
-        if (s->wave.has_rigid) zero_if_solid(s->wave.previous, s->wave.p_keep, &cell, 1);
+        const int64_t offset = absolute - s->window_start[w];
+        const int active = offset >= 0 && offset < s->window_length[w];
+        const REAL value = active ? s->window_pool[s->window_offset[w] + offset] : p[cell];
+        s->window_added[w] = (s->window_kind[w] == 2) ? 0 : value - p[cell];
+        p[cell] = value;
     }
+    /* Once all are done: two windows may hold the same cell. */
+    for (int64_t w = 0; w < s->n_windows && s->wave.has_rigid; w++)
+        if (s->window_kind[w] != 0) zero_if_solid(p, s->wave.p_keep, s->window_target + w, 1);
 }
 
 void acfdtd2d_scalar_run(acfdtd2d_scalar *s) {
@@ -1780,6 +1794,7 @@ void acfdtd2d_scalar_run(acfdtd2d_scalar *s) {
 
     for (int64_t step = 0; step < wave->n_steps; step++) {
         const int64_t absolute = wave->step_offset + step;
+        wave->at_start = absolute == 0;
         run_rows(&plan);
         /* The rows have zeroed their solids: what is written from here on is zeroed again if it is
          * in one. */

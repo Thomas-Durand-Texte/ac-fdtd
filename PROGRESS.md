@@ -1013,6 +1013,24 @@ what surrounds them. Corrected:
   counted as there. Its name now says what it is made from;
 - `step()` of the Torch backend recorded nothing.
 
+### The pressure-only scheme where a step is not the plain wave
+
+Driven from silence by sources in the middle of the room it was right; the review found where it was not:
+
+| Case | Error before | Now |
+| --- | --- | --- |
+| start with a field next to absorbing walls | 19 to 430 % | 2e-14 |
+| start with a flow into a solid | grows without limit | 5e-14 |
+| prescribed pressure, after its window | 340 % (2D), 93 % (3D) | 5e-14 |
+| source added during the run | 380 % (2D), 102 % (3D) | 5e-14 |
+| source in the open layer | peak 4 to 5 times too low | as the closed room, 1e-10 |
+
+The errors were in the NumPy references and the kernels followed them, so the tests of one against the other
+saw nothing; `tests/test_three_level.py` compares with the first-order scheme. The rules are in
+`three_level.py`. A prescribed pressure works with air absorption too. A velocity probe on a face of the
+layer reads its stored velocity; elsewhere it must be added before the first step, as the velocity of a
+field on its way is not known. A start can no longer be set during a run.
+
 ### Next
 
 Membranes in the front end.

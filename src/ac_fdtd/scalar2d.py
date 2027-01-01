@@ -14,8 +14,12 @@ which stores **two** arrays in any dimension (``p`` and the level before it). Th
 memory in 2D and half in 3D, and — because it touches less memory per step on a bandwidth-bound
 problem — about two to three times faster. It is **not an approximation**: started from
 ``p^{-1} = p^0`` (which is the first-order form's ``v^{-1/2} = 0``) it reproduces
-:class:`AcousticFDTD2D` to the last bit, interior and boundaries alike. ``tests/test_scalar2d.py``
+:class:`AcousticFDTD2D` to round-off, interior and boundaries alike. ``tests/test_scalar2d.py``
 holds that equivalence against the reference.
+
+In single precision one thing is worse. Nothing holds the mean pressure of a room whose walls are
+all rigid, and the round-off of three levels makes it drift: about a thousandth of the peak after
+20 000 steps, fifty times more than the first-order scheme. Any absorbing wall stops it.
 
 The velocity does not vanish from the physics, only from storage. Where it is still needed — a
 velocity probe, a locally-reacting wall, a rigid face — it is an O(1) quantity reconstructed from
@@ -39,7 +43,11 @@ Each boundary of :mod:`ac_fdtd.scheme2d` becomes a *three-level* relation on pre
   the discrete first time derivative: a radiation term, as the physics requires.
 * **Soft volume source** — injected as the *difference* ``S_n - S_{n-1}``, because the eliminated
   divergence already carries ``S_{n-1}``. Injecting ``S_n`` directly is the classic pressure-only
-  source error and shows up as a slow drift.
+  source error and shows up as a slow drift. Whatever else is added to a cell, a prescribed value
+  included, is taken away in the same manner (:mod:`ac_fdtd.three_level`); not in the absorbing
+  shell, which keeps its velocity.
+* **First step** — no step has solved the wall condition yet, so a wall cell starts with
+  ``(1 + a) p^1 = (1 - a) p^0 - (p^{-1} - p^0) + lam^2 * L_N(p^0)``.
 
 The matched absorbing layer of :class:`AcousticFDTD2D` is *not* here: it is natural in a
 first-order system. The air-relaxation states are (one cell array per process), driven by the
@@ -60,6 +68,7 @@ from .boundaries2d import WallAdmittances2D, wall_update_coefficients_2d
 from .cpml2d import AbsorbingBoundary2D, cpml_axis_profiles, refuse_oversized_layer
 from .grid2d import Grid2D, max_stable_time_step_2d
 from .medium import AIR, Medium
+from .three_level import HeldNode, hold, refuse_after_start, release, source_increments
 
 __all__ = ["ScalarFDTD2D"]
 
@@ -237,10 +246,13 @@ class ScalarFDTD2D:
         )
         self._momentum_coefficient = self.dtype.type(self.dt / (medium.density * grid.dx))
 
-        self._sources: list[tuple[tuple[int, int], np.ndarray]] = []
+        # Cell, signal, the first step it acted on, and what each step adds.
+        self._sources: list[tuple[tuple[int, int], np.ndarray, int, np.ndarray]] = []
         self._receivers: list[tuple[tuple[int, int], list[float]]] = []
         self._velocity_receivers: list[list] = []
-        self._prescribed_pressure: list[tuple[tuple[int, int], int, np.ndarray]] = []
+        self._held: list[HeldNode] = []
+        # v^{-1/2} of an initial state, until the first step: for the probes and the driven faces.
+        self._start_velocity: list[np.ndarray] | None = None
         # Driven velocity faces, keyed by (axis, cell whose lower face it is). Insertion order is
         # the order the corrections are applied in, so the compiled kernel can follow it exactly.
         self._faces: dict[tuple[int, tuple[int, int]], _VelocityFace] = {}
@@ -366,14 +378,22 @@ class ScalarFDTD2D:
         The velocity grid is eliminated, so the probe keeps one running value instead — the momentum
         step the scheme would have taken, accumulated at this one face:
         ``v^{n+1/2} = v^{n-1/2} - (dt/(rho dx)) (p^n_here - p^n_lower)``. O(1) per probe, not a
-        field. The recorded sample is ``v^{n-1/2}``, half a step behind the pressure at the same
-        index — exactly the offset :meth:`AcousticFDTD2D.probe_velocity` documents; average two
-        consecutive samples to recentre on a whole step. The lower face of a boundary cell is the
+        field. Sample ``n`` is at ``(n - 1/2) dt``, and that of a pressure receiver at
+        ``(n + 1) dt``: to compare them, average velocity samples ``n + 1`` and ``n + 2``. To be
+        added before the first step, except on a face whose velocity is stored: a driven one, or one
+        of the absorbing shell. The lower face of a boundary cell is the
         rigid wall line, which is always zero, and so is a face of a solid cell, absorbing or not.
         """
         index = self.grid.cell_index(point)
-        self._velocity_receivers.append([index, axis, 0.0, []])
+        if not (self._reads_shell(index, axis) or (axis, index) in self._faces):
+            refuse_after_start(self.step_index, "add a velocity receiver")
+        running = 0.0 if self._start_velocity is None else float(self._start_velocity[axis][index])
+        self._velocity_receivers.append([index, axis, running, []])
         return len(self._velocity_receivers) - 1
+
+    def _reads_shell(self, index: tuple[int, int], axis: int) -> bool:
+        """Whether the face below ``index`` is one of the shell, whose velocity is stored."""
+        return self._cpml and bool((self._need_x, self._need_y)[axis][index])
 
     @property
     def recorded_velocity(self) -> np.ndarray:
@@ -385,6 +405,7 @@ class ScalarFDTD2D:
     # -- construction API (the subset shared with AcousticFDTD2D) --------------------------
     def set_initial_pressure(self, field: np.ndarray) -> None:
         """Start from a given pressure at rest — both levels equal, so the velocity is zero."""
+        refuse_after_start(self.step_index, "set the initial pressure")
         self.p[:] = field
         self.p_old[:] = field
 
@@ -396,12 +417,26 @@ class ScalarFDTD2D:
         :func:`ac_fdtd.analytic2d.mode_initial_state`) as a pure sinusoid, exactly as in the
         first-order scheme.
         """
+        refuse_after_start(self.step_index, "set the initial state")
+        vx, vy = (np.array(component, dtype=self.dtype) for component in velocity)
+        if self._x_open is not None:  # no flow through the face of a solid
+            vx[1:-1, :] *= self._x_open
+            vy[:, 1:-1] *= self._y_open
+        if self._cpml:
+            self.vx[:] = vx
+            self.vy[:] = vy
+        self._start_velocity = [vx, vy]
+        for receiver in self._velocity_receivers:
+            receiver[2] = float(self._start_velocity[receiver[1]][receiver[0]])
+        for (axis, cell), face in self._faces.items():
+            face.value = self._start_velocity[axis][cell]
+
         self.p[:] = pressure
         coefficient = self.medium.density * self.medium.sound_speed**2 * self.dt / self.grid.dx
         divergence = np.zeros(self.grid.shape, dtype=self.dtype)
-        divergence += velocity[0][1:, :] - velocity[0][:-1, :]
-        divergence += velocity[1][:, 1:] - velocity[1][:, :-1]
-        self.p_old[:] = pressure + coefficient * divergence
+        divergence += vx[1:, :] - vx[:-1, :]
+        divergence += vy[:, 1:] - vy[:, :-1]
+        self.p_old[:] = self.p + coefficient * divergence
 
     def add_volume_source(self, point: tuple[float, float], signal: np.ndarray) -> None:
         """Inject a soft volume-velocity source into the cell containing ``point``.
@@ -411,7 +446,10 @@ class ScalarFDTD2D:
         ``p^n -> p^{n+1}``. Soft (added, not overwritten), so it does not scatter returning waves.
         """
         index = self.grid.cell_index(point)
-        self._sources.append((index, np.asarray(signal, dtype=self.dtype)))
+        samples = np.array(signal, dtype=self.dtype)
+        in_shell = self._cpml and bool(self._shell[index])
+        increments = source_increments(samples, self.step_index, in_shell)
+        self._sources.append((index, samples, self.step_index, increments))
 
     def add_prescribed_source(
         self,
@@ -431,12 +469,13 @@ class ScalarFDTD2D:
         """
         if start < 0:
             raise ValueError(f"start must be non-negative, got {start}")
-        samples = np.asarray(signal, dtype=self.dtype)
+        samples = np.array(signal, dtype=self.dtype)
         cell = self.grid.cell_index(point)
         if kind == "pressure":
             if axis is not None:
                 raise ValueError("axis is meaningless for a pressure source; leave it None")
-            self._prescribed_pressure.append((cell, start, samples))
+            in_shell = self._cpml and bool(self._shell[cell])
+            self._held.append(HeldNode(cell, start, samples, in_shell, self.dtype.type(0.0)))
         elif kind == "velocity":
             if axis not in (0, 1):
                 raise ValueError(f"velocity source needs axis in (0, 1), got {axis!r}")
@@ -484,6 +523,9 @@ class ScalarFDTD2D:
                 raise ValueError(
                     "a velocity source on a new face must be added before the first step"
                 )
+            value = self.dtype.type(0.0)
+            if self._start_velocity is not None:
+                value = self._start_velocity[axis][cell]
             lower = self._lower_cell(cell, axis)
             closed = False
             a_lower = self.dtype.type(0.0)
@@ -497,7 +539,7 @@ class ScalarFDTD2D:
                 closed,
                 self._wall_coefficient(cell),
                 a_lower,
-                self.dtype.type(0.0),
+                value,
             )
             self._faces[key] = face
         return face
@@ -549,6 +591,11 @@ class ScalarFDTD2D:
         flat_lap = lap.reshape(-1)
         idx = self._wall_indices
         a = self._wall_a
+        if self.step_index == 0:
+            # No step has solved the wall condition yet: p^{-1} - p^0 is the flow of v^{-1/2} alone.
+            start = (1.0 - a) * flat_p[idx] - (flat_old[idx] - flat_p[idx])
+            flat_new[idx] = (start + self._lambda_squared * flat_lap[idx]) / (1.0 + a)
+            return
         flat_new[idx] = (
             2.0 * flat_p[idx] - (1.0 - a) * flat_old[idx] + self._lambda_squared * flat_lap[idx]
         ) / (1.0 + a)
@@ -660,13 +707,15 @@ class ScalarFDTD2D:
             if self._cpml:
                 self._apply_cpml(p, p_new)
             self._inject_sources(p_new)
-        self._apply_prescribed_pressure(p_new)
+            release(self._held, p_new)
+        hold(self._held, p_new, self.step_index)
         if self._rigid_cells is not None:
             p_new[self._rigid_cells] = 0.0
 
         self.p_old = p
         self.p = p_new
         self.step_index += 1
+        self._start_velocity = None
         for index, samples in self._receivers:
             samples.append(self.p[index])
 
@@ -696,8 +745,7 @@ class ScalarFDTD2D:
         exactly what the rebuild needs, and it is then advanced to ``psi^n`` before use. Exact in
         exact arithmetic; the operations are reordered relative to the first-order scheme, so it
         agrees to round-off, not to the bit. Solid cells have all faces closed: ``L = 0`` and
-        ``p = 0`` there, so their divergence and states stay zero. A prescribed pressure node
-        breaks the previous step's relation, so it is not supported together with air.
+        ``p = 0`` there, so their divergence and states stay zero.
         """
         alpha = self._relaxed_coefficient
         step = self.step_index
@@ -707,11 +755,13 @@ class ScalarFDTD2D:
             # (zero for a start at rest).
             divergence = (self.p_old - p) / self._pressure_coefficient
         else:
-            # Undo the previous step's source increment and its wall solve, then divide alpha out.
+            # Undo what the previous step has added to the nodes, and its wall solve, then divide
+            # alpha out.
             unsourced = p.copy()
-            for index, signal in self._sources:
-                if step - 1 < len(signal):
+            for index, signal, first, _ in self._sources:
+                if first <= step - 1 < len(signal):
                     unsourced[index] -= self._source_coefficient * signal[step - 1]
+            release(self._held, unsourced)
             previous_offset = self._relaxation_sum()
             divergence = self.p_old + previous_offset - unsourced
             if self._wall_indices.size:
@@ -740,19 +790,16 @@ class ScalarFDTD2D:
             flat_new = p_new.reshape(-1)
             flat_new[idx] = (flat_new[idx] - a * p.reshape(-1)[idx]) / (1.0 + a)
         # The full sample, not the difference: the divergence above carries no source.
-        for index, signal in self._sources:
+        for index, signal, _, _ in self._sources:
             if step < len(signal):
                 p_new[index] += self._source_coefficient * signal[step]
         return p_new
 
     def _inject_sources(self, p_new: np.ndarray) -> None:
         step = self.step_index
-        for index, signal in self._sources:
-            now = signal[step] if step < len(signal) else 0.0
-            previous = signal[step - 1] if 0 < step <= len(signal) else 0.0
-            delta = now - previous
-            if delta != 0.0:
-                p_new[index] += self._source_coefficient * delta
+        for index, _, _, increments in self._sources:
+            if step < increments.size and increments[step] != 0.0:
+                p_new[index] += self._source_coefficient * increments[step]
 
     def _record_velocity(self, p: np.ndarray) -> None:
         """Append ``v^{n-1/2}`` for each probe, then advance its running value using ``p = p^n``."""
@@ -761,6 +808,9 @@ class ScalarFDTD2D:
         coefficient = self.dt / (self.medium.density * self.grid.dx)
         for record in self._velocity_receivers:
             index, axis, running, samples = record
+            if self._reads_shell(index, axis):
+                samples.append((self.vx, self.vy)[axis][index])
+                continue
             face = self._faces.get((axis, index))
             if face is not None:
                 # A driven face has one value, the stored one: the receiver must read what the
@@ -775,10 +825,3 @@ class ScalarFDTD2D:
                 if rigid is not None and (rigid[index] or rigid[tuple(lower)]):
                     continue  # closed: the p = 0 stored in a solid is no pressure to differentiate
                 record[2] = running - coefficient * (p[index] - p[tuple(lower)])
-
-    def _apply_prescribed_pressure(self, p_new: np.ndarray) -> None:
-        step = self.step_index
-        for index, start, signal in self._prescribed_pressure:
-            offset = step - start
-            if 0 <= offset < signal.size:
-                p_new[index] = signal[offset]

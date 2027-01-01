@@ -4,7 +4,7 @@ The stable state file: where the project is, what is known to work, what is not 
 and what to do next. [`PROGRESS.md`](PROGRESS.md) is the append-only log of what was measured
 and when; this file is the current picture and gets rewritten.
 
-**Last updated:** after the robustness of the compiled library. 1046 tests pass, 18 are skipped, `ruff` clean.
+**Last updated:** after the corrections of the pressure-only scheme. 1070 tests pass, 18 are skipped, `ruff` clean.
 
 ---
 
@@ -129,8 +129,14 @@ reference leads; the compiled kernels mirror it.
 
 **Golden outputs.** `tests/golden/` pins what the four NumPy references produce, bit for bit on the
 platform that recorded them and to round-off elsewhere. A change that means to move the numbers
-records them again with `uv run python tests/golden/golden_cases.py`. Done once: the two `mask-cpml`
-cases, when solid cells inside the CPML shell became rigid (they acted as a p = 0 surface).
+records them again with `uv run python tests/golden/golden_cases.py`. Done twice: the two `mask-cpml`
+cases, when solid cells inside the CPML shell became rigid (they acted as a p = 0 surface); the same two
+and the two scalar `prescribed-pressure` ones, when sources in the shell and the release of a held node
+were corrected.
+
+**What a pressure-only step must remember** is in `three_level.py`: what sources and held nodes have added
+to a cell is taken away in the next step, except in the absorbing shell. The velocity is not stored, so a
+start, and a velocity probe outside the shell, come before the first step.
 
 **Rigid obstacles (3D p–v).** `AcousticFDTD(rigid_cells=…)` is the 2D mask below with one more axis:
 energy exact, equal to `ScalarFDTD` with the same mask to round-off. `CAcousticFDTD(rigid_cells=…)` takes it too,
