@@ -212,16 +212,26 @@ RECT_AND_DRIVER = {
     },
 }  # fmt: skip
 SAMPLES = {"waveform": "samples", "amplitude_m3_s": 2, "samples": [0, 1, -1], "sample_rate_hz": 8e3}
+CONE = {
+    "id": "c",
+    "membrane": {
+        "host": "tube", "face": "+x", "centre_m": [0.5, 0.5], "disc_radius_m": 0.1,
+        "cone_depth_m": 0.05, "dome_radius_m": 0.04, "dome_depth_m": -0.02,
+    },
+    "drive": {"kind": "velocity", "input": {
+        "waveform": "sine", "amplitude_m_s": 0.1, "frequency_hz": 100}},
+}  # fmt: skip
 ALTERNATIVES = [
     {**MINIMAL, "objects": [TUBE], "speakers": [RECT_AND_DRIVER]},
     {**MINIMAL, "sources": [{"id": "a", "position_m": [0, 0, 0], "input": SAMPLES}]},
     {**MINIMAL, "domain": {"size_m": [1, 1, 1], "boundary": "room", "wall_absorption": 0.36}},
     {**MINIMAL, "grid": {"f_max_hz": 1000, "dx_m": 0.01}},
+    {**MINIMAL, "objects": [TUBE], "speakers": [CONE]},
 ]
 
 
 def test_the_alternatives():
-    tube, samples, room, spacing = map(load_scene, ALTERNATIVES)
+    tube, samples, room, spacing, cone = map(load_scene, ALTERNATIVES)
     shape = Cylinder("tube", 0, (0.5, 0.5), 0.2, (0, 1), 0.05, (False, True))
     assert tube.objects == (SceneObject(shape, 0.0),)
     (speaker,) = tube.speakers
@@ -237,6 +247,7 @@ def test_the_alternatives():
     walls = load_scene(_with("domain.wall_absorption", each, ALTERNATIVES[2])).domain.walls
     assert walls.values == tuple(admittance_from_absorption(i / 10) for i in range(6))
     assert spacing.grid.dx_m == 0.01
+    assert cone.speakers[0].membrane.shape == Disc(0.1, 0.05, 0.04, -0.02)
     without = _with("speakers.0.drive.input", ..., ALTERNATIVES[0])
     assert load_scene(without).speakers[0].drive.input is None
 
@@ -330,7 +341,11 @@ def test_one_mistake_gives_one_error_at_its_place(path, value, expected):
 
 
 def test_the_errors_of_the_other_forms():
-    tube, samples, room, _ = ALTERNATIVES
+    tube, samples, room, _, cone = ALTERNATIVES
+    where = "speakers.0.membrane"
+    assert "is negative" in _issue(_with(f"{where}.cone_depth_m", -1, cone))
+    assert "dome_radius must be from 0" in _issue(_with(f"{where}.dome_radius_m", 1, cone))
+    assert 'unknown key "cone_depth_m"' in _issue(_with(f"{where}.cone_depth_m", 0.1, tube))
     assert "a room has no open face" in _issue(_with("domain.cpml_cells", 4, room))
     assert "walls -x, +x, -y, +y, -z, +z" in _issue(_with("domain.wall_absorption", ..., room))
     signal = "sources.0.input."

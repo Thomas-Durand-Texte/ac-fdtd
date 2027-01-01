@@ -4,7 +4,7 @@ The stable state file: where the project is, what is known to work, what is not 
 and what to do next. [`PROGRESS.md`](PROGRESS.md) is the append-only log of what was measured
 and when; this file is the current picture and gets rewritten.
 
-**Last updated:** after the faster open boundaries of the 3D pressure-only C kernel. 838 tests pass, `ruff` clean.
+**Last updated:** after the cone and dome membranes. 873 tests pass, 18 are skipped, `ruff` clean.
 
 ---
 
@@ -14,7 +14,7 @@ and when; this file is the current picture and gets rewritten.
 | --- | --- |
 | Scheme | Staggered pressure–velocity, 2nd order in space and time, Courant 1 by default; a 2D peer `AcousticFDTD2D` (Courant 1/√2) with the same walls, layer, air and exact energy identity |
 | Geometry | Rectangular rooms; a grid rounds each axis to whole cells and reports what it built. The NumPy p–v references (`AcousticFDTD`, `AcousticFDTD2D`) and the pressure-only schemes also take a **rigid-cell mask** (`rigid_cells=…`): lossless interior obstacles of any staircased shape |
-| Geometry builders | `ac_fdtd.geometry`: boxes, tubes, spheres, baffles and membranes in metres → the padded grid, the rigid-cell mask, the admittance of the absorbing surfaces, the membranes' faces and a report of what the staircase changed (`build_geometry`, `lattice_dx`). Axis-aligned, 3D. Refuses leaks, vanished walls and blocked membranes |
+| Geometry builders | `ac_fdtd.geometry`: boxes, tubes, spheres, baffles and membranes in metres → the padded grid, the rigid-cell mask, the admittance of the absorbing surfaces, the membranes' faces and a report of what the staircase changed (`build_geometry`, `lattice_dx`). Axis-aligned, 3D. Refuses leaks, vanished walls and blocked membranes. A round membrane is flat, or a cone, a dome or both (`Disc(radius, cone_depth, dome_radius, dome_depth)`), made of steps and moving as one rigid piece |
 | Scene files | `ac_fdtd.scene.load_scene`: a simulation in JSON (`ac-fdtd-scene/1`), open air or a room, with the absorption of its walls and objects → checked dataclasses, every mistake reported with its place and a hint. `ANNOTATED_EXAMPLE` shows every field. `check` then says if it can run here: what the solvers can do, dx, steps, memory (refused before anything is allocated if over the limits of `~/.config/ac-fdtd/limits.toml`), geometry, positions and drivers. `run` runs it under these limits, can be stopped, and writes its results in a folder that `load_results` reads. From a terminal: `ac-fdtd scene check, run, status, results, schema` |
 | Walls | Rigid, locally reacting real admittance, impedance-matched; from an absorption coefficient or directly |
 | Free field | Graded matched absorbing layer, any subset of the six faces |

@@ -396,6 +396,8 @@ ANNOTATED_EXAMPLE = """\
         "face": "+x",                   // the side of the host its front looks to
         "centre_m": [0.4, 0.4],         // on the two other axes, in the order x, y, z
         "disc_radius_m": 0.065 },       // or "rect_m": [0.1, 0.2], its sides on those axes
+        // a disc is flat, or a cone with "cone_depth_m" inwards, a dome with "dome_radius_m" in its
+        // middle and "dome_depth_m" outwards (negative: inwards), or both
       "drive": {
         "kind": "velocity",             // velocity | driver
                                         // driver: "driver": "ac-loudspeaker/ts", "params": {...},
@@ -472,6 +474,13 @@ def _positive(value: Any) -> float:
     number = _number(value)
     if number <= 0.0:
         raise _Bad(f"{_show(value)} is not positive", "give a number above 0")
+    return number
+
+
+def _not_negative(value: Any) -> float:
+    number = _number(value)
+    if number < 0.0:
+        raise _Bad(f"{_show(value)} is negative", "give 0 or more")
     return number
 
 
@@ -849,9 +858,17 @@ def _read_membrane(node: _Reader, name: str | None) -> Membrane | None:
         node.report("rect_m", "disc_radius_m gives a shape already", "keep only one of the two")
     radius = node.take("disc_radius_m", _positive, None if node.has("rect_m") else _REQUIRED)
     sides = node.take("rect_m", _list_of(_positive, count=2), None)
+    relief = {}
+    if not node.has("rect_m"):  # else unknown keys: only a disc has a shape
+        relief = {
+            "cone_depth": node.take("cone_depth_m", _not_negative, 0.0),
+            "dome_radius": node.take("dome_radius_m", _not_negative, 0.0),
+            "dome_depth": node.take("dome_depth_m", _number, 0.0),
+        }
     if radius is not None:
-        shape = Disc(radius)
-    elif sides is not None:
+        # Made in build, which reports what the shape itself refuses.
+        return node.build(lambda: Membrane(name or "", host, face, centre, Disc(radius, **relief)))
+    if sides is not None:
         shape = Rect(*sides)
     return node.build(lambda: Membrane(name or "", host, face, centre, shape))
 

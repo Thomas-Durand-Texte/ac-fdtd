@@ -90,6 +90,9 @@ machine; the limits can be set in `~/.config/ac-fdtd/limits.toml`. `run` stops a
 gets `--force`. `scene status <run>` follows a run from another terminal, and Ctrl-C stops it and
 keeps the results so far. Every command takes `--json`.
 
+A round membrane (`disc_radius_m`) is flat, or a cone with `cone_depth_m`, a dome with `dome_radius_m` and
+`dome_depth_m`, or both. It moves as one rigid piece.
+
 Instead of a velocity, a speaker can have a driver that the air loads: a mass on a spring is built
 in, and other packages can add theirs through the entry points `ac_fdtd.drivers`.
 

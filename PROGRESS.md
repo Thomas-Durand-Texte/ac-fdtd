@@ -946,6 +946,19 @@ count, not the values.
 
 The 2D kernel still shares its layer by rows, unequal in the same way.
 
+### Membranes with a shape
+
+A round membrane can be a cone, a dome that stands out or goes in, or both. The solvers have not changed:
+they already took a plug whose faces are at any depth. `build_geometry` makes it from the profile.
+
+- It is one cell thick, and more where it is steep: air passes between two neighbouring columns when the
+  back of one is in front of the front of the other. 150 random shapes, some steeper than 45 degrees, in
+  walls of one and two cells: none leaks.
+- The faces are those of the flat disc, moved along the axis by at most half a cell from the profile
+  (more at the edge of a dome, which is vertical there). So `Sd` is still the projected area.
+- In a closed box the four shapes give `rho c^2 Sd x / V` to 1e-10, `V` being the air left behind them.
+- It moves as one piece: a real cone bends above some frequency, and this one does not.
+
 ### Next
 
 Membranes in the front end.

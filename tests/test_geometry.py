@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from scipy import ndimage
 
+from ac_fdtd import geometry
 from ac_fdtd.boundaries import FACES
 from ac_fdtd.cpml import AbsorbingBoundary
 from ac_fdtd.geometry import (
@@ -227,6 +228,118 @@ def test_a_membrane_in_a_baffle_and_one_in_the_cap_of_a_tube():
     assert built.report.membranes[0].thickness_cells == 2
 
 
+SHAPES = {
+    "cone": Disc(0.2, cone_depth=0.12),
+    "cone and dome": Disc(0.2, cone_depth=0.12, dome_radius=0.08, dome_depth=0.05),
+    "inverted dome": Disc(0.2, dome_radius=0.2, dome_depth=-0.1),
+    "dome": Disc(0.2, dome_radius=0.2, dome_depth=0.1),
+}
+
+
+def _shaped(shape, face=Side.X_MAX, host=None, dx=0.025, **options):
+    host = host or Box("cabinet", (0.4, 0.3, 0.2), (0.9, 0.9, 0.8), wall=0.05)
+    centre = [c for a, c in enumerate((0.65, 0.6, 0.5)) if a != face.axis]
+    membrane = Membrane("m", host.id, face, tuple(centre), shape)
+    return build_geometry(SIZE, dx, [host], [membrane], **options)
+
+
+def test_the_profile_of_a_shape_is_the_one_drawn_by_hand():
+    """Along a radius: the edge, the middle of the cone, the foot, the middle of the dome."""
+    r = np.array([0.2, 0.14, 0.08, 0.0]) / 0.025
+    expected = {
+        "cone": [0.0, 0.036, 0.072, 0.12],
+        "cone and dome": [0.0, 0.06, 0.12, 0.07],
+        "inverted dome": [0.0, 0.1 * math.sqrt(0.51), 0.1 * math.sqrt(0.84), 0.1],
+        "dome": [0.0, -0.1 * math.sqrt(0.51), -0.1 * math.sqrt(0.84), -0.1],
+    }
+    for name, shape in SHAPES.items():
+        found = shape.inwards(r, 0.0 * r, 0.025) * 0.025
+        assert found == pytest.approx(expected[name], abs=1e-12), name
+
+
+@pytest.mark.parametrize("face", Side)
+@pytest.mark.parametrize("name", SHAPES)
+def test_a_shaped_membrane_on_each_side_of_a_box(name, face):
+    """The same faces as a flat one, moved along the axis by the profile: same area, same flow."""
+    shape = SHAPES[name]
+    flat, built = _shaped(Disc(0.2), face), _shaped(shape, face)
+    faces, reference = built.membranes["m"], flat.membranes["m"]
+    assert faces.area == reference.area and faces.front.size == faces.back.size
+    across = [a for a in range(3) if a != face.axis]
+
+    def columns(cells):
+        index = np.array(np.unravel_index(cells, built.grid.shape))
+        order = np.lexsort(index[across])
+        return index[across][:, order], index[face.axis][order]
+
+    places, wall = columns(reference.front)
+    shifted, depth = columns(faces.front)
+    np.testing.assert_array_equal(shifted, places)
+    centre = [c for a, c in enumerate((0.65, 0.6, 0.5)) if a != face.axis]
+    offsets = [(i + 0.5) - c / 0.025 for i, c in zip(places, centre, strict=True)]
+    inwards = (wall - depth) * face.sign
+    error = np.abs(inwards - shape.inwards(*offsets, 0.025))
+    inner = np.hypot(*offsets) < 0.8 * 0.2 / 0.025  # a dome is steep at its edge
+    assert np.all(error[inner] <= 0.5 + 1e-6)
+    (report,) = built.report.membranes
+    assert report.depth == pytest.approx(shape.depth)
+    assert abs(report.grid_depth - report.depth) <= 0.025 and report.thickness_cells == 1
+
+
+def test_no_shape_has_a_hole():
+    """However steep, and whatever the thickness of the wall: the build looks for a way through."""
+    rng = np.random.default_rng(1)
+    for _ in range(150):
+        radius = rng.uniform(0.06, 0.22)
+        foot = rng.uniform(0.0, 0.9) * radius
+        shape = Disc(radius, rng.uniform(0.0, 0.25), foot, rng.uniform(-0.12, 0.25))
+        host = Box("cabinet", (0.4, 0.3, 0.2), (0.9, 0.9, 0.8), wall=rng.choice([0.025, 0.05]))
+        built = _shaped(shape, host=host)
+        assert built.membranes["m"].front.size == built.membranes["m"].back.size
+
+
+def test_a_hole_in_a_shape_would_be_found():
+    """What the test above relies on."""
+    host = Box("cabinet", (0.4, 0.3, 0.2), (0.9, 0.9, 0.8), wall=0.05)
+    membrane = Membrane("m", "cabinet", Side.X_MAX, (0.6, 0.5), SHAPES["cone and dome"])
+    builder = geometry._Builder(SIZE, 0.025, 0, ())
+    raster = builder.rasterise(host)
+    plug = builder.plug(membrane, raster)
+    rigid = np.zeros(builder.grid.shape, dtype=bool)
+    rigid[raster.window] = raster.solid
+    rigid[tuple(plug.opened.T)] = False
+    rigid[tuple(plug.cells.T)] = True
+    builder.check_leaks(host, raster, rigid, [plug])
+    assert builder.problems == []
+    rigid[tuple(plug.cells[0])] = False
+    builder.check_leaks(host, raster, rigid, [plug])
+    assert "leaks" in builder.problems[0]
+
+
+def test_a_shape_the_grid_loses_is_a_warning():
+    built = _shaped(Disc(0.2, dome_radius=0.2, dome_depth=0.005))
+    assert any("0 m deep on the grid instead of 0.005" in text for text in built.report.warnings)
+    assert _shaped(SHAPES["cone"]).report.warnings == ()
+
+
+def test_shapes_that_are_refused():
+    for wrong, text in (
+        ({"cone_depth": -0.1}, "cone_depth must not be negative"),
+        ({"dome_radius": 0.3}, "dome_radius must be from 0 to the radius"),
+        ({"dome_depth": 0.1}, "a dome_depth needs a dome_radius"),
+        ({"dome_radius": 0.1, "dome_depth": math.inf}, "dome_depth must be finite"),
+        ({"cone_depth": 0.1, "dome_radius": 0.2}, "a cone needs a dome_radius smaller"),
+    ):
+        with pytest.raises(ValueError, match=text):
+            Disc(0.2, **wrong)
+    with pytest.raises(GeometryError, match="so deep that it touches cabinet"):
+        _shaped(Disc(0.2, cone_depth=0.48, dome_radius=0.05))
+    with pytest.raises(GeometryError, match="out of the domain"):
+        _shaped(Disc(0.2, dome_radius=0.2, dome_depth=0.9))
+    with pytest.raises(GeometryError, match="absorbing layer"):
+        _shaped(Disc(0.2, dome_radius=0.2, dome_depth=0.6), cpml_cells=4)
+
+
 def test_membranes_that_are_refused():
     def refused(face="+x", centre=(0.6, 0.45), shape=None, host="cabinet", others=(), **options):
         membrane = Membrane("m", host, face, centre, shape or Rect(0.2, 0.2))
@@ -358,15 +471,29 @@ def test_a_closed_box_compresses_its_air_by_the_volume_the_membrane_sweeps():
     the mass of air exactly, so any leak, wrong area or wrong volume shows, to round-off."""
     membrane = Membrane("woofer", "cabinet", Side.X_MAX, (0.6, 0.45), Disc(0.13))
     built = build_geometry(SIZE, DX, [CABINET], [membrane], cpml_cells=5)
+    inside = np.zeros(built.grid.shape, dtype=bool)
+    inside[5 + 10 : 5 + 16, 5 + 8 : 5 + 16, 5 + 6 : 5 + 12] = True
+    _check_stiffness(built, "woofer", inside)
+
+
+@pytest.mark.parametrize("name", SHAPES)
+def test_a_shaped_membrane_compresses_the_air_that_is_left_behind_it(name):
+    """As the flat one, with the volume that the cone takes from the box, or the dome adds."""
+    built = _shaped(SHAPES[name], dx=0.05, cpml_cells=5)
+    regions, _ = ndimage.label(~built.rigid_cells)  # of air that touches
+    inside = regions == regions[5 + 9, 5 + 7, 5 + 5]  # a corner of the box
+    assert not inside[0, 0, 0]
+    _check_stiffness(built, "m", inside)
+
+
+def _check_stiffness(built, name, inside):
     boundary = AbsorbingBoundary.open_field(built.cpml_cells, faces=built.absorbing)
     solver = ScalarFDTD(built.grid, rigid_cells=built.rigid_cells, absorbing_boundary=boundary)
-    faces = built.membranes["woofer"]
+    faces = built.membranes[name]
     velocity = 0.1 * np.random.default_rng(0).random(200)
     solver.add_membrane(faces, PrescribedVelocity(velocity, solver.dt))
     solver.run(200)
-
-    inside = solver.p[5:-5, 5:-5, 5:-5][10:16, 8:16, 6:12]
-    volume = 0.3 * 0.4 * 0.3
+    volume = np.count_nonzero(inside) * built.grid.dx**3
     displacement = velocity.sum() * solver.dt
     stiffness = solver.medium.density * solver.medium.sound_speed**2 * faces.area / volume
-    assert inside.mean() == pytest.approx(-stiffness * displacement, rel=1e-10)
+    assert solver.p[inside].mean() == pytest.approx(-stiffness * displacement, rel=1e-10)

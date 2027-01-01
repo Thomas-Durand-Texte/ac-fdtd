@@ -13,6 +13,7 @@ from ac_fdtd import c_backend
 from ac_fdtd.air import AirAbsorption
 from ac_fdtd.boundaries import AbsorbingLayer
 from ac_fdtd.cpml import AbsorbingBoundary
+from ac_fdtd.geometry import Baffle, Disc, Membrane, build_geometry
 from ac_fdtd.grid import Grid
 from ac_fdtd.membrane import MassSpringDamper, PrescribedVelocity, membrane_faces
 from ac_fdtd.scalar import ScalarFDTD
@@ -206,6 +207,24 @@ def test_a_loudspeaker_box_in_an_open_field_matches():
     for solver in solvers:
         solver.run(200)
     _assert_same(solvers[1], solvers[0], 1)
+
+
+@both_kernels
+def test_a_cone_with_a_dome_matches(scheme):
+    """Its faces are at many depths, and its back at others."""
+    size = tuple(n * DX for n in GRID.shape)
+    middle = (GRID.ny // 2 * DX, GRID.nz // 2 * DX)
+    cone = Disc(3.4 * DX, cone_depth=2.0 * DX, dome_radius=1.6 * DX, dome_depth=3.0 * DX)
+    built = build_geometry(
+        size, DX, [Baffle("wall", 0, (5 * DX, 6 * DX))], [Membrane("m", "wall", "+x", middle, cone)]
+    )
+    faces = built.membranes["m"]
+    assert len(set(np.unravel_index(faces.front, GRID.shape)[0])) > 2
+    membranes = [(faces, lambda s: _driver(s, faces))]
+    expected, got = (_build(cls, built.rigid_cells, membranes) for cls in PAIRS[scheme])
+    for solver in (expected, got):
+        solver.run(200)
+    _assert_same(got, expected, 1)
 
 
 @both_kernels

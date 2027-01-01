@@ -27,9 +27,10 @@ millionth of a cell. Curved surfaces become staircases, and their area does not 
 one when ``dx`` shrinks (a sphere's tends to 1.5 times it), although the volume does.
 
 **What is refused.** Geometry that would run and give a wrong answer: an object out of the domain, a
-wall that vanishes between two centres, a closed box or tube that leaks, a membrane that is not flat
-or not free on both sides. All the problems are collected in one :class:`GeometryError`. What is
-only inexact, such as a wall of 1.5 cells, is a warning in the report.
+wall that vanishes between two centres, a closed box or tube that leaks, a membrane in a wall that
+is not flat, or not free on both sides. All the problems are collected in one
+:class:`GeometryError`. What is only inexact, such as a wall of 1.5 cells, is a warning in the
+report.
 """
 
 from __future__ import annotations
@@ -447,29 +448,75 @@ class Baffle(_Object):
 
 @dataclass(frozen=True)
 class Disc:
-    """A round membrane."""
+    """A round membrane: flat, or a cone, a dome, or both, moving as one rigid piece.
+
+    From its edge, level with the front of the wall, the cone goes ``cone_depth`` inwards, down to
+    ``dome_radius`` or to a point if there is no dome. The dome starts there and its middle is
+    ``dome_depth`` further out, or in when it is negative. A dome alone has the ``dome_radius`` of
+    the whole membrane and no ``cone_depth``.
+    """
 
     radius: float
+    cone_depth: float = 0.0
+    dome_radius: float = 0.0
+    dome_depth: float = 0.0
 
     def __post_init__(self) -> None:
         _check_positive("disc", "radius", self.radius)
+        if not (self.cone_depth >= 0.0 and math.isfinite(self.cone_depth)):
+            raise ValueError(f"disc: cone_depth must not be negative, got {self.cone_depth}")
+        if not 0.0 <= self.dome_radius <= self.radius:
+            raise ValueError(
+                f"disc: dome_radius must be from 0 to the radius, {self.radius:g}, "
+                f"got {self.dome_radius}"
+            )
+        if not math.isfinite(self.dome_depth):
+            raise ValueError(f"disc: dome_depth must be finite, got {self.dome_depth}")
+        if self.dome_depth and not self.dome_radius:
+            raise ValueError("disc: a dome_depth needs a dome_radius")
+        if self.cone_depth and self.dome_radius == self.radius:
+            raise ValueError("disc: a cone needs a dome_radius smaller than the radius")
 
     @property
     def area(self) -> float:
+        """The projected area: what moves air along the axis, whatever the shape."""
         return math.pi * self.radius**2
 
     @property
     def half_widths(self) -> tuple[float, float]:
         return (self.radius, self.radius)
 
+    @property
+    def is_flat(self) -> bool:
+        return self.cone_depth == 0.0 and self.dome_depth == 0.0
+
+    @property
+    def depth(self) -> float:
+        """Between its furthest points along the axis, its edge included, in metres."""
+        ends = (0.0, self.cone_depth, self.cone_depth - self.dome_depth)
+        return max(ends) - min(ends)
+
     def contains(self, a: np.ndarray, b: np.ndarray, dx: float) -> np.ndarray:
         """``a`` and ``b`` are distances from the centre along the two axes, in cells."""
         return np.sqrt(a**2 + b**2) < self.radius / dx - _TOLERANCE
 
+    def inwards(self, a: np.ndarray, b: np.ndarray, dx: float) -> np.ndarray:
+        """How far its front is behind that of the wall at these places, in cells; negative when it
+        stands out."""
+        r = np.sqrt(a**2 + b**2) * dx
+        if self.dome_radius == self.radius:
+            cone = np.zeros_like(r)
+        else:
+            cone = self.cone_depth * (self.radius - r) / (self.radius - self.dome_radius)
+        if not self.dome_radius:
+            return cone / dx
+        height = self.dome_depth * np.sqrt(np.maximum(0.0, 1.0 - (r / self.dome_radius) ** 2))
+        return np.where(r < self.dome_radius, self.cone_depth - height, cone) / dx
+
 
 @dataclass(frozen=True)
 class Rect:
-    """A rectangular membrane, its sides along the two axes in increasing order."""
+    """A flat rectangular membrane, its sides along the two axes in increasing order."""
 
     width: float
     height: float
@@ -486,6 +533,10 @@ class Rect:
     def half_widths(self) -> tuple[float, float]:
         return (0.5 * self.width, 0.5 * self.height)
 
+    @property
+    def is_flat(self) -> bool:
+        return True
+
     def contains(self, a: np.ndarray, b: np.ndarray, dx: float) -> np.ndarray:
         return (np.abs(a) < 0.5 * self.width / dx - _TOLERANCE) & (
             np.abs(b) < 0.5 * self.height / dx - _TOLERANCE
@@ -494,7 +545,11 @@ class Rect:
 
 @dataclass(frozen=True)
 class Membrane:
-    """A piston through a flat wall of another object, over the whole thickness of the wall.
+    """A piston through a flat wall of another object.
+
+    A flat one is as thick as the wall. A cone or a dome is one cell thick, more where it is steep
+    so that it has no hole, and its edge is level with the front of the wall: the hole of the wall
+    is open behind it.
 
     Args:
         host: The ``id`` of that object.
@@ -539,6 +594,8 @@ class MembraneReport:
 
     ``grid_area`` is the ``Sd`` of the simulation, which the force and the flow both use.
     ``centre_offset`` is the distance in metres between the centre of its cells and the one asked.
+    ``thickness_cells`` is that of its thinnest part. ``depth`` and ``grid_depth`` are between its
+    furthest points along its axis, in metres, 0 when it is flat.
     """
 
     id: str
@@ -546,6 +603,8 @@ class MembraneReport:
     grid_area: float
     centre_offset: float
     thickness_cells: int
+    depth: float
+    grid_depth: float
 
 
 @dataclass(frozen=True)
@@ -655,6 +714,54 @@ class _Raster:
     solid: np.ndarray
 
 
+@dataclass
+class _Plug:
+    """A membrane on the grid. Each array has one cell a row, as three grid indices.
+
+    ``opened`` are the cells of the wall it leaves empty. ``front_air`` is the air in the hollow of
+    a cone, which is outside the host although within its walls, and ``back_air`` the air under a
+    dome that stands out, which is inside the host although beyond them.
+    """
+
+    cells: np.ndarray
+    opened: np.ndarray
+    front_air: np.ndarray
+    back_air: np.ndarray
+    report: MembraneReport
+
+
+def _faces(
+    shape: Disc | Rect,
+    offsets: Sequence[np.ndarray],
+    section: np.ndarray,
+    first: int,
+    last: int,
+    dx: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Where the front and the back of a membrane are in each column of its section, as depths in
+    cells. The wall is from ``first`` to ``last``.
+
+    Air goes from cell to cell through their faces. So it would pass between two columns side by
+    side, or between one and the wall, if the back of one were in front of the front of the other.
+    """
+    if shape.is_flat:
+        ones = np.ones(np.count_nonzero(section), dtype=np.int64)
+        return first * ones, last * ones
+    inwards = shape.inwards(offsets[0][:, None], offsets[1][None, :], dx)
+    # As for any object, a centre on the surface is air: the first solid one is strictly behind it.
+    front = first + np.floor(inwards - 0.5 + _TOLERANCE).astype(np.int64) + 1
+    # One more column around, which is the wall.
+    inside = np.pad(section, 1)
+    fronts = np.pad(front, 1)
+    fronts[~inside] = first
+    neighbours = [(shift, axis) for axis in (0, 1) for shift in (-1, 1)]
+    edge = np.any([~np.roll(inside, *side) for side in neighbours], axis=0)
+    fronts[edge & inside] = np.minimum(fronts[edge & inside], last)
+    deepest = np.max([np.roll(fronts, *side) for side in neighbours], axis=0)
+    backs = np.maximum(fronts + 1, deepest)
+    return fronts[inside], backs[inside]
+
+
 class _Builder:
     def __init__(self, size, dx, cpml_cells, absorbing) -> None:
         self.dx = dx
@@ -741,16 +848,25 @@ class _Builder:
                     f"{item.id}: its round wall is {asked:.3g} cells thick, so uneven on the grid"
                 )
 
-    def check_leaks(self, item: _Object, raster: _Raster, rigid: np.ndarray) -> None:
+    def check_leaks(
+        self, item: _Object, raster: _Raster, rigid: np.ndarray, plugs: Sequence[_Plug]
+    ) -> None:
         """Air must not go from the cavity of a closed object to the outside.
 
         Any way out crosses, somewhere, from an air cell of the outer region to an air cell that is
         not in it, through one face. So it is enough to look at those pairs, with no flood fill.
+        ``plugs`` are its membranes, whose shape moves the limit between the two.
         """
         # One more cell around, where the grid has one: past the grid's edge there is a rigid wall.
+        low = np.array([part.start for part in raster.window])
+        high = np.array([part.stop for part in raster.window])
+        for plug in plugs:
+            if len(plug.back_air):  # under a dome, so maybe past the bounding box of the host
+                low = np.minimum(low, plug.back_air.min(axis=0))
+                high = np.maximum(high, plug.back_air.max(axis=0) + 1)
         window = tuple(
-            slice(max(part.start - 1, 0), min(part.stop + 1, n))
-            for part, n in zip(raster.window, self.grid.shape, strict=True)
+            slice(int(max(a - 1, 0)), int(min(b + 1, n)))
+            for a, b, n in zip(low, high, self.grid.shape, strict=True)
         )
         inside = np.zeros([part.stop - part.start for part in window], dtype=bool)
         inside[
@@ -759,13 +875,17 @@ class _Builder:
                 for part, around in zip(raster.window, window, strict=True)
             )
         ] = raster.outer
+        start = [part.start for part in window]
+        for plug in plugs:
+            inside[tuple((plug.front_air - start).T)] = False
+            inside[tuple((plug.back_air - start).T)] = True
         air = ~rigid[window]
         for axis in range(3):
             lower = tuple(slice(None, -1) if a == axis else slice(None) for a in range(3))
             upper = tuple(slice(1, None) if a == axis else slice(None) for a in range(3))
             leak = air[lower] & air[upper] & (inside[lower] != inside[upper])
             if leak.any():
-                cell = np.argwhere(leak)[0] + [part.start for part in window]
+                cell = np.argwhere(leak)[0] + start
                 point = [
                     float((i + 0.5 - pad[0]) * self.dx)
                     for i, pad in zip(cell, self.pads, strict=True)
@@ -802,8 +922,8 @@ class _Builder:
             smallest=item.smallest() / self.dx,
         )
 
-    def plug(self, membrane: Membrane, host: _Raster) -> tuple[np.ndarray, MembraneReport] | None:
-        """The cells of the host the membrane replaces, as an ``(n, 3)`` array of grid indices."""
+    def plug(self, membrane: Membrane, host: _Raster) -> _Plug | None:
+        """The cells of the membrane, and those of the host it replaces."""
         axis, sign = membrane.face.axis, membrane.face.sign
         across = _others(axis)
         for a, c, half in zip(across, membrane.centre, membrane.shape.half_widths, strict=True):
@@ -844,21 +964,42 @@ class _Builder:
             )
             return None
 
-        depth = np.arange(first[0], last[0])
-        if sign > 0:
-            depth = len(columns) - 1 - depth
+        front, back = _faces(membrane.shape, offsets, section, int(first[0]), int(last[0]), self.dx)
         a, b = (index.astype(np.int64) for index in np.nonzero(section))
-        cells = np.zeros((depth.size * a.size, 3), dtype=np.int64)
-        cells[:, axis] = np.repeat(depth, a.size) + host.window[axis].start
-        cells[:, across[0]] = np.tile(a, depth.size) + host.window[across[0]].start
-        cells[:, across[1]] = np.tile(b, depth.size) + host.window[across[1]].start
 
+        def cells(start, stop) -> np.ndarray:
+            """Those from ``start`` to ``stop``, depths in each column of the section."""
+            counts = np.maximum(stop - start, 0)
+            column = np.repeat(np.arange(a.size), counts)
+            depth = np.arange(column.size) - np.repeat(np.cumsum(counts) - counts, counts)
+            depth += np.repeat(start, counts)
+            window = host.window[axis]
+            index = np.zeros((column.size, 3), dtype=np.int64)
+            index[:, axis] = window.stop - 1 - depth if sign > 0 else window.start + depth
+            index[:, across[0]] = a[column] + host.window[across[0]].start
+            index[:, across[1]] = b[column] + host.window[across[1]].start
+            return index
+
+        plug = cells(front, back)
+        if np.any((plug[:, axis] < 0) | (plug[:, axis] >= self.grid.shape[axis])):
+            self.problems.append(f"{membrane.id}: it goes out of the domain")
+            return None
+        # Behind the wall, where only a shape goes.
+        beyond = np.arange(len(columns))[:, None]
+        if np.any(columns & (beyond >= last) & (beyond < back)):
+            self.problems.append(f"{membrane.id}: it is so deep that it touches {membrane.host}")
+            return None
+
+        ends = (0, int(front.min() - first[0]), int(front.max() - first[0]))  # 0 is the edge
+        shape = membrane.shape
         report = MembraneReport(
             id=membrane.id,
-            area=membrane.shape.area,
+            area=shape.area,
             grid_area=a.size * self.dx**2,
             centre_offset=self.dx * float(np.hypot(offsets[0][a].mean(), offsets[1][b].mean())),
-            thickness_cells=depth.size,
+            thickness_cells=int((back - front).min()),
+            depth=0.0 if shape.is_flat else shape.depth,
+            grid_depth=self.dx * (max(ends) - min(ends)),
         )
         error = report.grid_area / report.area - 1.0
         if abs(error) > _AREA_WARNING:
@@ -866,7 +1007,21 @@ class _Builder:
                 f"{membrane.id}: its area on the grid is {100.0 * error:+.1f} % off, "
                 f"{report.grid_area:.4g} m2 instead of {report.area:.4g}"
             )
-        return cells, report
+        off = abs(report.grid_depth - report.depth) / self.dx
+        if off > 1.0 + _TOLERANCE or (report.depth and not report.grid_depth):
+            self.warnings.append(
+                f"{membrane.id}: its shape is {report.grid_depth:.4g} m deep on the grid instead "
+                f"of {report.depth:.4g}: a smaller dx would keep it"
+            )
+        return _Plug(
+            cells=plug,
+            opened=np.concatenate(
+                [cells(first, np.minimum(front, last)), cells(np.maximum(back, first), last)]
+            ),
+            front_air=cells(first, front),
+            back_air=cells(back, first),
+            report=report,
+        )
 
     def in_layer(self, cells: np.ndarray) -> bool:
         """Whether any of these cells (flat indices) is in the absorbing layer."""
@@ -971,7 +1126,7 @@ def build_geometry(
 
     faces: dict[str, MembraneFaces] = {}
     membrane_reports = []
-    plugs: dict[str, np.ndarray] = {}
+    plugs: dict[str, _Plug] = {}
     for membrane in membranes:
         host = rasters.get(membrane.host)
         if host is None:
@@ -980,21 +1135,28 @@ def build_geometry(
         built = builder.plug(membrane, host)
         if built is None:
             continue
-        cells, report = built
         plug = np.zeros_like(rigid)
-        plug[tuple(cells.T)] = True
+        plug[tuple(built.opened.T)] = True  # for now: nothing else may be in the hole either
+        plug[tuple(built.cells.T)] = True
         others = [
             name
             for name, raster in rasters.items()
             if name != membrane.host and np.any(plug[raster.window] & raster.solid)
         ]
-        others += [name for name, other in plugs.items() if plug[tuple(other.T)].any()]
+        others += [
+            name
+            for name, other in plugs.items()
+            if plug[tuple(np.concatenate([other.cells, other.opened]).T)].any()
+        ]
         if others:
             builder.problems.append(f"{membrane.id}: it overlaps {', '.join(others)}")
             continue
-        plugs[membrane.id] = cells
+        plugs[membrane.id] = built
         if admittance is not None:
             admittance[plug] = 0.0  # the solvers refuse a membrane that absorbs
+        plug[tuple(built.opened.T)] = False
+        rigid[tuple(built.opened.T)] = False
+        rigid[tuple(built.cells.T)] = True
         try:
             found = membrane_faces(rigid, plug, membrane.face.axis, membrane.face.sign, dx)
         except ValueError as error:
@@ -1004,12 +1166,13 @@ def build_geometry(
             builder.problems.append(f"{membrane.id}: it touches the absorbing layer")
             continue
         faces[membrane.id] = found
-        membrane_reports.append(report)
+        membrane_reports.append(built.report)
 
     if not builder.problems:  # else a wall already known to be missing is reported twice
         for item in objects:
             if item.closed:
-                builder.check_leaks(item, rasters[item.id], rigid)
+                own = [plugs[m.id] for m in membranes if m.host == item.id]
+                builder.check_leaks(item, rasters[item.id], rigid, own)
     if builder.problems:
         raise GeometryError(builder.problems)
     return BuiltGeometry(
