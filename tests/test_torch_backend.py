@@ -118,3 +118,16 @@ def test_the_gpu_agrees_with_the_cpu_at_the_same_precision():
     on_cpu.run(100)
     on_gpu.run(100)
     np.testing.assert_allclose(on_gpu.p.cpu().numpy(), on_cpu.p.numpy(), rtol=1e-4, atol=1e-6)
+
+
+def test_steps_taken_one_by_one_are_recorded():
+    reference, candidate = _paired()
+    for solver in (reference, candidate):
+        solver.run(3)
+        for _ in range(4):
+            solver.step()
+        solver.run(3)
+    assert candidate.recorded_pressure.shape[1] == 10
+    np.testing.assert_allclose(
+        candidate.recorded_pressure, reference.recorded_pressure, rtol=1e-12, atol=1e-15
+    )

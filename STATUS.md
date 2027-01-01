@@ -4,7 +4,7 @@ The stable state file: where the project is, what is known to work, what is not 
 and what to do next. [`PROGRESS.md`](PROGRESS.md) is the append-only log of what was measured
 and when; this file is the current picture and gets rewritten.
 
-**Last updated:** after the faster 2D kernels. 1014 tests pass, 18 are skipped, `ruff` clean.
+**Last updated:** after the robustness of the compiled library. 1046 tests pass, 18 are skipped, `ruff` clean.
 
 ---
 
@@ -92,9 +92,14 @@ runtime aborts the process.
 on GitHub Actions and only run locally. Anything touching either backend wants
 `uv sync --extra torch && uv run pytest` before pushing.
 
-**Threads.** One pool for all the kernels. A thread without work looks for some for a few tens of
+**Threads.** One pool for all the kernels of a precision, which takes one run at a time: solvers in two Python
+threads wait for each other, at each call of `run`. A thread without work looks for some for a few tens of
 microseconds before it sleeps: waking one costs more than a step of a small grid. On a machine busy with
 other work, too many threads are slower than a few: `set_threads` sets the most a run may take.
+
+**The compiled library.** Its file name holds a fingerprint of the source, the compiler and the flags, so a
+stale one is never used. It is built next to the source, or in `~/.cache/ac-fdtd/lib` when that folder is
+read-only. The kernels get bare addresses: `_real`, `_signal` and `_check_field` refuse what they would misread.
 
 **Benchmarks.** Roughly 10 % run-to-run variance. Quote one run rather than mixing them, and
 re-run `scripts/backend_benchmark.py` rather than editing a number in a table.

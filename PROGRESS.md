@@ -999,6 +999,20 @@ it gave 18.
   instead of letting it go. Runs with several such sources were wrong;
 - a driven face on a wall, inside the matched layer: once let go, its velocity was not damped.
 
+### A review, and the compiled library as a guest
+
+A review of the whole package (2027-01-01) found the kernels right on some 20 000 random scenes, and weak in
+what surrounds them. Corrected:
+
+- two solvers run from two Python threads shared one pool without a word: wrong results, a hang or a crash.
+  They take turns now. `set_threads` during a run, a child made by `fork`, and a machine that refuses more
+  threads hung as well;
+- types other than float32 and float64 were read as one of them, beyond the end of the array. Refused, like a
+  field replaced by an array of another shape, type or order;
+- a library that was stale, damaged, half-written by another process or made for another machine was used, or
+  counted as there. Its name now says what it is made from;
+- `step()` of the Torch backend recorded nothing.
+
 ### Next
 
 Membranes in the front end.

@@ -931,7 +931,10 @@ static pthread_cond_t work_done = PTHREAD_COND_INITIALIZER;
 static pthread_t workers[MAX_THREADS];
 static helper helpers[MAX_THREADS];
 
-static int n_threads = 0;      /* workers including the calling thread */
+/* One run at a time: there is one pool, and two Python threads may each run a solver (ctypes lets go
+ * of the interpreter's lock). Held by every function that uses the pool or changes it. */
+static pthread_mutex_t run_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int n_threads;   /* workers including the calling thread; 0 before the first use */
 static atomic_int outstanding; /* helper threads still working on this sweep */
 static atomic_int caller_asleep;
 static const void *shared_state = NULL;
@@ -1082,26 +1085,67 @@ static int default_threads(void) {
     return online > 0 ? (int)online : 1;
 }
 
-/* Set the thread count; 0 asks for the default above. Returns what was set. */
-int acfdtd_set_threads(int requested) {
+/* A child made by fork() has the memory of its parent but none of its helpers, and maybe a lock that
+ * nobody will release. It starts again without a pool. */
+static void forget_pool(void) {
+    pthread_mutex_init(&run_lock, NULL);
+    pthread_mutex_init(&pool_lock, NULL);
+    pthread_cond_init(&work_done, NULL);
+    atomic_store(&caller_asleep, 0);
+    n_threads = 0;
+}
+
+static void watch_forks(void) { pthread_atfork(NULL, NULL, forget_pool); }
+
+static int make_pool(int requested) {
+    static pthread_once_t watched = PTHREAD_ONCE_INIT;
+    pthread_once(&watched, watch_forks);
+
     if (requested <= 0) requested = default_threads();
     if (requested > MAX_THREADS) requested = MAX_THREADS;
     if (requested == n_threads) return n_threads;
 
     stop_pool();
-    n_threads = requested;
-    for (int index = 1; index < n_threads; index++) {
-        atomic_store(&helpers[index].ticket, 0);
-        atomic_store(&helpers[index].asleep, 0);
-        pthread_cond_init(&helpers[index].called, NULL);
-        pthread_create(&workers[index], NULL, worker_main, (void *)(intptr_t)index);
+    int made = 1;
+    for (; made < requested; made++) {
+        helper *other = &helpers[made];
+        atomic_store(&other->ticket, 0);
+        atomic_store(&other->asleep, 0);
+        pthread_cond_init(&other->called, NULL);
+        /* Refused where the number of processes is limited: make do with those there are. */
+        if (pthread_create(&workers[made], NULL, worker_main, (void *)(intptr_t)made) != 0) {
+            pthread_cond_destroy(&other->called);
+            break;
+        }
     }
-    return n_threads;
+    n_threads = made;
+    return made;
 }
 
+static void begin_run(void) {
+    pthread_mutex_lock(&run_lock);
+    if (n_threads == 0) make_pool(0);
+}
+
+static void end_run(void) { pthread_mutex_unlock(&run_lock); }
+
+/* Set the thread count; 0 asks for the default above. Returns what was set. Waits for a run that
+ * another thread has started. */
+int acfdtd_set_threads(int requested) {
+    pthread_mutex_lock(&run_lock);
+    const int made = make_pool(requested);
+    pthread_mutex_unlock(&run_lock);
+    return made;
+}
+
+/* Does not wait for a run: there is a pool then, and its size is known. */
 int acfdtd_thread_count(void) {
-    if (n_threads == 0) acfdtd_set_threads(0);
-    return n_threads;
+    const int known = n_threads;
+    if (known > 0) return known;
+    begin_run();
+    const int made = n_threads;
+    end_run();
+    return made;
 }
 
 /* Run a sweep over [0, extent) on `team` threads, at most n_threads. The calling thread takes chunk 0
@@ -1152,7 +1196,7 @@ static void move_membranes(const acfdtd *s) {
 /* Steps [first, last) of a chunk of n_steps, which is also the row length of the recording. Without
  * a membrane the caller asks for the whole chunk at once. */
 void acfdtd_run(acfdtd *s, int64_t step_offset, int64_t first, int64_t last) {
-    if (n_threads == 0) acfdtd_set_threads(0);
+    begin_run();
 
     for (int64_t step = first; step < last; step++) {
         const int64_t absolute = step_offset + step;
@@ -1176,6 +1220,7 @@ void acfdtd_run(acfdtd *s, int64_t step_offset, int64_t first, int64_t last) {
         for (int64_t receiver = 0; receiver < s->n_receivers; receiver++)
             s->recording[receiver * s->n_steps + step] = s->p[s->receiver_index[receiver]];
     }
+    end_run();
 }
 
 /* Soft sources after the wall solve, so a source on a wall cell is not divided by 1 + a. The
@@ -1196,7 +1241,7 @@ static void inject_sources(const acfdtd_scalar *s, int64_t absolute) {
 /* Steps [first, last) of a chunk, as above. Leaves the newest level in `current`, having swapped the
  * two pointers once per step. The caller tracks which of its two arrays that is by counting steps. */
 void acfdtd_scalar_run(acfdtd_scalar *s, int64_t first, int64_t last) {
-    if (n_threads == 0) acfdtd_set_threads(0);
+    begin_run();
 
     for (int64_t step = first; step < last; step++) {
         const int64_t absolute = s->step_offset + step;
@@ -1238,6 +1283,7 @@ void acfdtd_scalar_run(acfdtd_scalar *s, int64_t first, int64_t last) {
         for (int64_t r = 0; r < s->n_receivers; r++)
             s->recording[r * s->n_steps + step] = s->current[s->receiver_index[r]];
     }
+    end_run();
 }
 
 /* ============================================================= the 2D kernel ============ */
@@ -1495,7 +1541,7 @@ static void apply_prescribed_pressure_2d(const acfdtd2d *s) {
 }
 
 void acfdtd2d_run(acfdtd2d *s, int64_t step_offset) {
-    if (n_threads == 0) acfdtd_set_threads(0);
+    begin_run();
 
     row_plan plan = {.state = s, .begin = velocity_row_2d, .finish = pressure_row_2d};
     plan.team = team_for((int64_t)s->nx * s->ny);
@@ -1521,6 +1567,7 @@ void acfdtd2d_run(acfdtd2d *s, int64_t step_offset) {
         for (int64_t receiver = 0; receiver < s->n_receivers; receiver++)
             s->recording[receiver * s->n_steps + step] = s->p[s->receiver_index[receiver]];
     }
+    end_run();
 }
 
 /* ================================================= the pressure-only 2D kernel =========== */
@@ -1723,7 +1770,7 @@ static void apply_prescribed_pressure_scalar_2d(acfdtd2d_scalar *s, int64_t abso
 }
 
 void acfdtd2d_scalar_run(acfdtd2d_scalar *s) {
-    if (n_threads == 0) acfdtd_set_threads(0);
+    begin_run();
     acfdtd_scalar *wave = &s->wave;
 
     row_plan plan = {.state = wave, .begin = begin_scalar_row_2d, .finish = finish_scalar_row_2d};
@@ -1752,4 +1799,5 @@ void acfdtd2d_scalar_run(acfdtd2d_scalar *s) {
         for (int64_t rec = 0; rec < wave->n_receivers; rec++)
             wave->recording[rec * wave->n_steps + step] = wave->current[wave->receiver_index[rec]];
     }
+    end_run();
 }

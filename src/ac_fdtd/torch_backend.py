@@ -308,7 +308,7 @@ class TorchAcousticFDTD:
             indices = torch.as_tensor(self._receiver_indices, device=self.device, dtype=torch.long)
         for local_step in range(n_steps):
             try:
-                self.step()
+                self._step()
             except BaseException:
                 # A driver that raised, or Ctrl-C: drop the samples that were never computed.
                 if self._receiver_indices:
@@ -318,7 +318,11 @@ class TorchAcousticFDTD:
                 self._recording[:, offset + local_step] = self.p.view(-1)[indices]
 
     def step(self) -> None:
-        """Advance one time step, preserving the ``(p^n, v^{n-1/2})`` pairing."""
+        """Advance one time step, recorded like the others."""
+        self.run(1)
+
+    def _step(self) -> None:
+        """One time step of the fields, preserving the ``(p^n, v^{n-1/2})`` pairing."""
         # The reference asks the drivers after its velocity update. Before it p^n is the same, and a
         # driver that raises leaves the fields on a whole step.
         membrane_velocities = self._ask_drivers() if self._membranes else []

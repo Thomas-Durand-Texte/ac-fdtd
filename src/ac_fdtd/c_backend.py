@@ -2,8 +2,9 @@
 
 The library is compiled on first use rather than vendored, so there is no architecture-specific
 binary in the repository and it is built by whatever compiler is present. Compilation takes a
-few hundred milliseconds, the result is cached next to the source, and it is rebuilt whenever
-the C file is newer — an edit cannot be silently ignored.
+few hundred milliseconds, the result is cached next to the source (or in the user's cache, when
+that folder is read-only), and its name holds a fingerprint of the source, the compiler and the
+flags — an edit cannot be silently ignored.
 
 There is nothing to install first: threading is pthreads rather than OpenMP, for reasons the
 C file explains, so the build needs only a C compiler.
@@ -22,9 +23,14 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import hashlib
 import math
+import operator
+import os
+import platform
 import subprocess
 import sysconfig
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
@@ -57,6 +63,7 @@ __all__ = [
 ]
 
 _SOURCE = Path(__file__).resolve().parent / "c" / "acfdtd.c"
+_CACHE = Path("~/.cache/ac-fdtd/lib")
 _MAX_RELAXATION = 4
 # The 0/1 masks of the solids: one byte per face or cell whatever the field's precision. A mask per
 # axis in fp64 would take more memory than the two pressure levels of the scalar scheme.
@@ -67,46 +74,96 @@ _BASE_FLAGS = ["-O3", "-fno-fast-math", "-ffp-contract=off", "-shared", "-fPIC",
 _libraries: dict[str, ctypes.CDLL] = {}
 
 
-def _library_path(dtype: np.dtype) -> Path:
-    suffix = sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"
-    return _SOURCE.with_name(f"acfdtd_{'f64' if dtype == np.float64 else 'f32'}{suffix}")
+def _real(dtype: np.dtype) -> np.dtype:
+    """The precision asked, refused unless a kernel is compiled for it.
+
+    The kernels get bare addresses: any other type, or the other byte order, would be read as if it
+    were one of these two, beyond the end of the array for a smaller one.
+    """
+    dtype = np.dtype(dtype)
+    if dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+        raise ValueError(f"the compiled kernels take float32 or float64, not {dtype.str!r}")
+    return dtype
 
 
 def _compiler() -> list[str]:
     return (sysconfig.get_config_var("CC") or "cc").split()
 
 
+def _library_name(dtype: np.dtype) -> tuple[str, str]:
+    """The file name of a library: what it is for, then a fingerprint of what it is made from.
+
+    A library is used only for the very source, compiler and flags that made it. Dates are no help:
+    a copy or an install can give a new source an older one.
+    """
+    machine = f"{platform.system()}-{platform.machine()}".lower()
+    kind = f"acfdtd_{'f64' if dtype == np.float64 else 'f32'}-{machine}-"
+    made_from = [_SOURCE.read_bytes(), " ".join([*_compiler(), *_BASE_FLAGS]).encode()]
+    suffix = sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"
+    return kind, hashlib.sha256(b"\0".join(made_from)).hexdigest()[:12] + suffix
+
+
 def _compile(target: Path, dtype: np.dtype) -> None:
+    """Compile under a name of our own, then give it the real one: no other process ever sees half
+    a library, and one that uses the old file keeps it."""
     real = "double" if dtype == np.float64 else "float"
-    command = [
-        *_compiler(),
-        *_BASE_FLAGS,
-        f"-DREAL={real}",
-        str(_SOURCE),
-        "-o",
-        str(target),
-        "-lm",
-    ]
-    subprocess.run(command, check=True, capture_output=True)
+    handle, name = tempfile.mkstemp(dir=target.parent, prefix=".acfdtd-", suffix=target.suffix)
+    os.close(handle)
+    command = [*_compiler(), *_BASE_FLAGS, f"-DREAL={real}", str(_SOURCE), "-o", name, "-lm"]
+    try:
+        subprocess.run(command, check=True, capture_output=True, text=True)
+        os.replace(name, target)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 def build(dtype: np.dtype = np.float64, force: bool = False) -> Path:
-    """Compile the shared library for one precision, skipping work that is already done."""
-    dtype = np.dtype(dtype)
-    target = _library_path(dtype)
-    if not force and target.exists() and target.stat().st_mtime >= _SOURCE.stat().st_mtime:
+    """Compile the shared library for one precision, skipping work that is already done.
+
+    Next to the source, or in the user's cache when that folder cannot be written. Raises
+    ``RuntimeError``, with what the compiler said.
+    """
+    dtype = _real(dtype)
+    kind, fingerprint = _library_name(dtype)
+    folders = [_SOURCE.parent, _CACHE.expanduser()]
+    if not force:
+        for folder in folders:
+            if (folder / (kind + fingerprint)).exists():
+                return folder / (kind + fingerprint)
+
+    problems = []
+    for folder in folders:
+        target = folder / (kind + fingerprint)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            _compile(target, dtype)
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(f"could not compile {_SOURCE}:\n{error.stderr}") from error
+        except OSError as error:  # a folder that cannot be written, or no compiler at all
+            problems.append(str(error))
+            continue
+        if folder == _SOURCE.parent:  # the cache may serve several versions of the package
+            for old in [*folder.glob(f"{kind}*"), _legacy_library(dtype)]:
+                if old != target:
+                    old.unlink(missing_ok=True)
         return target
-    try:
-        _compile(target, dtype)
-    except (subprocess.CalledProcessError, OSError) as error:
-        raise RuntimeError(f"could not compile {_SOURCE}") from error
-    return target
+    raise RuntimeError(f"could not compile {_SOURCE}: {'; '.join(problems)}")
+
+
+def _legacy_library(dtype: np.dtype) -> Path:
+    """The name a library had before it said what it is made from."""
+    suffix = sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"
+    return _SOURCE.with_name(f"acfdtd_{'f64' if dtype == np.float64 else 'f32'}{suffix}")
 
 
 def _library(dtype: np.dtype) -> ctypes.CDLL:
+    dtype = _real(dtype)
     key = str(dtype)
     if key not in _libraries:
-        library = ctypes.CDLL(str(build(dtype)))
+        try:
+            library = ctypes.CDLL(str(build(dtype)))
+        except OSError:  # a damaged file: made again, once
+            library = ctypes.CDLL(str(build(dtype, force=True)))
         library.acfdtd_struct_size.restype = ctypes.c_size_t
         library.acfdtd_scalar_struct_size.restype = ctypes.c_size_t
         library.acfdtd_scalar_run.restype = None
@@ -126,9 +183,9 @@ def _library(dtype: np.dtype) -> ctypes.CDLL:
 
 
 def is_available() -> bool:
-    """Whether a compiler that can build the kernel is present."""
+    """Whether the kernels can be built and loaded here."""
     try:
-        build()
+        _library(np.float64)
         return True
     except (RuntimeError, OSError):
         return False
@@ -136,13 +193,30 @@ def is_available() -> bool:
 
 def build_report() -> dict[str, object]:
     """How the library was built and what it can use. Read this before quoting a timing."""
-    build()
     library = _library(np.float64)
     return {
         "compiler": " ".join(_compiler()),
         "flags": list(_BASE_FLAGS),
         "threads": int(library.acfdtd_thread_count()),
     }
+
+
+def _signal(signal: np.ndarray, dtype: np.dtype) -> np.ndarray:
+    """The samples of a source, as a copy: the caller may use the array again."""
+    samples = np.array(signal, dtype=dtype)
+    if samples.ndim != 1:
+        raise ValueError(f"a signal has one dimension, this one has the shape {samples.shape}")
+    return samples
+
+
+def _check_field(name: str, field: np.ndarray, shape: tuple[int, ...], dtype: np.dtype) -> None:
+    """Refuse a field that was replaced by an array the kernel would misread."""
+    fits = isinstance(field, np.ndarray) and field.shape == shape and field.dtype == dtype
+    if not (fits and field.flags.c_contiguous and field.flags.writeable):
+        raise ValueError(
+            f"{name} must stay a {dtype} array of shape {shape}, writeable and in C order: "
+            f"to set its values, write into it ({name}[:] = ...)"
+        )
 
 
 def _structure(dtype: np.dtype) -> type[ctypes.Structure]:
@@ -639,7 +713,7 @@ class CAcousticFDTD(_MembraneHost):
         means anyway.
         """
         flat = int(np.ravel_multi_index(self.grid.cell_index(point), self.grid.shape))
-        signal = np.asarray(signal, dtype=self.dtype)
+        signal = _signal(signal, self.dtype)
         length = max(self._source_signal.shape[1], signal.size)
 
         padded = np.zeros((self._source_signal.shape[0] + 1, length), dtype=self.dtype)
@@ -682,6 +756,10 @@ class CAcousticFDTD(_MembraneHost):
         """Advance ``n_steps`` inside the compiled loop, or one by one with a membrane."""
         if n_steps <= 0:
             return
+        _check_field("p", self.p, self.grid.shape, self.dtype)
+        for axis, component in enumerate(self.velocity):
+            shape = self.grid.velocity_shape(axis)
+            _check_field(f"velocity[{axis}]", component, shape, self.dtype)
 
         recording = np.zeros((self._receiver_index.size, n_steps), dtype=self.dtype)
         pointer_array = (
@@ -897,7 +975,7 @@ class CAcousticFDTD2D:
     def add_volume_source(self, point: tuple[float, float], signal: np.ndarray) -> None:
         """Add a volume-velocity source; signals are zero-padded to a common length, as in 3D."""
         flat = int(np.ravel_multi_index(self.grid.cell_index(point), self.grid.shape))
-        signal = np.asarray(signal, dtype=self.dtype)
+        signal = _signal(signal, self.dtype)
         length = max(self._source_signal.shape[1], signal.size)
 
         padded = np.zeros((self._source_signal.shape[0] + 1, length), dtype=self.dtype)
@@ -927,9 +1005,10 @@ class CAcousticFDTD2D:
         index is into the pressure field or the chosen velocity grid, computed here so the kernel
         just writes it.
         """
+        start = operator.index(start)  # a step, so a whole number
         if start < 0:
             raise ValueError(f"start must be non-negative, got {start}")
-        samples = np.asarray(signal, dtype=self.dtype)
+        samples = _signal(signal, self.dtype)
         cell = self.grid.cell_index(point)
         if kind == "pressure":
             if axis is not None:
@@ -961,6 +1040,10 @@ class CAcousticFDTD2D:
         """Advance ``n_steps`` inside the compiled 2D loop."""
         if n_steps <= 0:
             return
+        _check_field("p", self.p, self.grid.shape, self.dtype)
+        for axis, component in enumerate(self.velocity):
+            shape = self.grid.velocity_shape(axis)
+            _check_field(f"velocity[{axis}]", component, shape, self.dtype)
 
         recording = np.zeros((self._receiver_index.size, n_steps), dtype=self.dtype)
         real = ctypes.c_double if self.dtype == np.float64 else ctypes.c_float
@@ -1348,7 +1431,7 @@ class CScalarFDTD(_MembraneHost):
     def add_volume_source(self, point: tuple[float, float, float], signal: np.ndarray) -> None:
         """A soft source on the simulation's clock: sample ``k`` belongs to global step ``k``."""
         cell = self.grid.cell_index(point)
-        self._sources.append((self._flat(cell), np.asarray(signal, dtype=self.dtype)))
+        self._sources.append((self._flat(cell), _signal(signal, self.dtype)))
 
     def add_membrane(self, faces: MembraneFaces, driver: MembraneDriver) -> int:
         """As :meth:`ac_fdtd.scalar.ScalarFDTD.add_membrane`, with the same refusals, above all
@@ -1749,7 +1832,7 @@ class CScalarFDTD2D:
             buffer[:] = field
 
     def add_volume_source(self, point: tuple[float, float], signal: np.ndarray) -> None:
-        self._sources.append((self.grid.cell_index(point), np.asarray(signal, dtype=self.dtype)))
+        self._sources.append((self.grid.cell_index(point), _signal(signal, self.dtype)))
 
     def add_prescribed_source(
         self,
@@ -1765,9 +1848,10 @@ class CScalarFDTD2D:
         the cell containing ``point`` along ``axis``. The stored face values and the windows are
         carried across :meth:`run` calls, so a run can be split anywhere.
         """
+        start = operator.index(start)  # a step, so a whole number
         if start < 0:
             raise ValueError(f"start must be non-negative, got {start}")
-        samples = np.asarray(signal, dtype=self.dtype)
+        samples = _signal(signal, self.dtype)
         cell = self.grid.cell_index(point)
         if kind == "pressure":
             if axis is not None:
