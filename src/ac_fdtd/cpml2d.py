@@ -33,7 +33,7 @@ from .boundaries2d import FACES
 from .grid2d import Grid2D
 from .medium import Medium
 
-__all__ = ["AbsorbingBoundary2D", "cpml_axis_profiles"]
+__all__ = ["AbsorbingBoundary2D", "cpml_axis_profiles", "refuse_oversized_layer"]
 
 
 @dataclass(frozen=True)
@@ -117,6 +117,20 @@ class AbsorbingBoundary2D:
     def has_axis(self, axis: int) -> tuple[bool, bool]:
         """Whether this boundary lines the low and high side of ``axis``."""
         return ((axis, 0) in self.faces, (axis, 1) in self.faces)
+
+
+def refuse_oversized_layer(boundary, shape: tuple[int, ...]) -> None:
+    """Refuse a layer that leaves no cell inside, in 2D or in 3D.
+
+    Along each axis, only the layers on its own two walls count: a duct open at its ends may be
+    narrower than its layers are deep.
+    """
+    for axis, cells in enumerate(shape):
+        if sum(boundary.has_axis(axis)) * boundary.thickness >= cells:
+            raise ValueError(
+                f"absorbing layer of {boundary.thickness} cells does not fit a {shape} grid: "
+                f"no cell is left inside along {'xyz'[axis]}"
+            )
 
 
 def cpml_axis_profiles(

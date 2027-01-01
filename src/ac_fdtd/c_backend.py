@@ -39,7 +39,7 @@ from .boundaries2d import (
     wall_update_coefficients_2d,
 )
 from .cpml import AbsorbingBoundary, cpml_axis_profiles_3d
-from .cpml2d import AbsorbingBoundary2D, cpml_axis_profiles
+from .cpml2d import AbsorbingBoundary2D, cpml_axis_profiles, refuse_oversized_layer
 from .grid import Grid, max_stable_time_step
 from .grid2d import Grid2D, max_stable_time_step_2d
 from .medium import AIR, Medium
@@ -1292,8 +1292,7 @@ class CScalarFDTD(_MembraneHost):
         grid = self.grid
         shape = grid.shape
         thickness = boundary.thickness
-        if 2 * thickness >= min(shape):
-            raise ValueError(f"absorbing layer of {thickness} cells does not fit a {shape} grid")
+        refuse_oversized_layer(boundary, grid.shape)
 
         profiles = cpml_axis_profiles_3d(grid, self.medium, self.dt, boundary)
         self._cpml_profiles = [
@@ -1840,10 +1839,7 @@ class CScalarFDTD2D:
         grid = self.grid
         nx, ny = grid.shape
         thickness = boundary.thickness
-        if 2 * thickness >= min(nx, ny):
-            raise ValueError(
-                f"absorbing layer of {thickness} cells does not fit a {grid.shape} grid"
-            )
+        refuse_oversized_layer(boundary, grid.shape)
 
         profiles = cpml_axis_profiles(grid, self.medium, self.dt, boundary)
         none = [np.array([value, value]) for value in (1.0, 1.0, 0.0)]  # kappa, b, a of no layer

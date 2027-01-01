@@ -57,7 +57,7 @@ import numpy as np
 
 from .air import AirAbsorption
 from .boundaries2d import WallAdmittances2D, wall_update_coefficients_2d
-from .cpml2d import AbsorbingBoundary2D, cpml_axis_profiles
+from .cpml2d import AbsorbingBoundary2D, cpml_axis_profiles, refuse_oversized_layer
 from .grid2d import Grid2D, max_stable_time_step_2d
 from .medium import AIR, Medium
 
@@ -294,10 +294,7 @@ class ScalarFDTD2D:
         grid = self.grid
         nx, ny = grid.shape
         thickness = boundary.thickness
-        if 2 * thickness >= min(nx, ny):
-            raise ValueError(
-                f"absorbing layer of {thickness} cells does not fit a {grid.shape} grid"
-            )
+        refuse_oversized_layer(boundary, grid.shape)
 
         profiles = cpml_axis_profiles(grid, self.medium, self.dt, boundary)
         cast = self.dtype.type

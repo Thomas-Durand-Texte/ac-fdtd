@@ -27,6 +27,7 @@ import numpy as np
 from .air import AirAbsorption
 from .boundaries import WallAdmittances, wall_update_coefficients
 from .cpml import AbsorbingBoundary, cpml_axis_profiles_3d
+from .cpml2d import refuse_oversized_layer
 from .grid import Grid, max_stable_time_step
 from .medium import AIR, Medium
 from .membrane import MembraneDriver, MembraneFaces, MembraneRecord, membrane_force
@@ -243,10 +244,7 @@ class ScalarFDTD:
     def _setup_cpml(self, boundary: AbsorbingBoundary) -> None:
         grid = self.grid
         thickness = boundary.thickness
-        if 2 * thickness >= min(grid.shape):
-            raise ValueError(
-                f"absorbing layer of {thickness} cells does not fit a {grid.shape} grid"
-            )
+        refuse_oversized_layer(boundary, grid.shape)
 
         profiles = cpml_axis_profiles_3d(grid, self.medium, self.dt, boundary)
         self._kappa_v, self._b_v, self._a_v = {}, {}, {}
