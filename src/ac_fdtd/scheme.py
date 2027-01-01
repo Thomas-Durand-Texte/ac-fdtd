@@ -57,8 +57,10 @@ from .boundaries import (
     wall_update_coefficients,
 )
 from .grid import Grid, max_stable_time_step
+from .inputs import first_step, signal_samples, solid_mask
 from .medium import AIR, Medium
 from .membrane import MembraneDriver, MembraneFaces, MembraneRecord, membrane_force
+from .recordings import channel_of_lists, table_of_lists
 
 __all__ = ["AcousticFDTD"]
 
@@ -238,11 +240,7 @@ class AcousticFDTD:
         self._rigid_cells: np.ndarray | None = None
         self._open: list[np.ndarray] = []
         if rigid_cells is not None:
-            rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
-            if rigid.shape != grid.shape:
-                raise ValueError(
-                    f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
-                )
+            rigid = solid_mask(rigid_cells, grid.shape)
             self._rigid_cells = rigid
             self._open = [~(rigid[_lower(axis)] | rigid[_upper(axis)]) for axis in _AXES]
 
@@ -279,7 +277,7 @@ class AcousticFDTD:
         about at the instant of injection and wrong for everything after.
         """
         index = self.grid.cell_index(point)
-        self._sources.append((index, np.asarray(signal, dtype=self.dtype)))
+        self._sources.append((index, signal_samples(signal, self.dtype)))
 
     def add_prescribed_source(
         self,
@@ -300,8 +298,9 @@ class AcousticFDTD:
         ``kind="pressure"`` overwrites the pressure of the cell containing ``point``.
         ``kind="velocity"`` overwrites one velocity component (``axis`` required) on the lower
         face of that cell — the same face :meth:`probe_velocity` reads, half a cell towards the
-        origin. A velocity source placed on a boundary plane the interior update never touches
-        (a wall face) persists as set from step to step, which is the driven-wall / piston case.
+        origin. A point on the far wall, ``x = Lx``, drives the wall itself. On either wall the
+        interior update never touches the face, which then persists as set from step to step: the
+        driven-wall / piston case.
 
         Being hard, a prescribed source conserves no energy and scatters waves that return to
         it; that is the point of it, and why the soft source is kept for additive,
@@ -317,9 +316,8 @@ class AcousticFDTD:
             axis: Velocity component ``0``/``1``/``2`` for ``kind="velocity"``; must be ``None``
                 for pressure.
         """
-        if start < 0:
-            raise ValueError(f"start must be non-negative, got {start}")
-        samples = np.asarray(signal, dtype=self.dtype)
+        start = first_step(start)
+        samples = signal_samples(signal, self.dtype)
         index = self.grid.cell_index(point)
         if kind == "pressure":
             if axis is not None:
@@ -328,7 +326,8 @@ class AcousticFDTD:
         elif kind == "velocity":
             if axis not in (0, 1, 2):
                 raise ValueError(f"velocity source needs axis in (0, 1, 2), got {axis!r}")
-            self._prescribed_velocity.append((axis, index, start, samples))
+            face = self.grid.face_index(point, axis)
+            self._prescribed_velocity.append((axis, face, start, samples))
         else:
             raise ValueError(f"kind must be 'pressure' or 'velocity', got {kind!r}")
 
@@ -412,10 +411,16 @@ class AcousticFDTD:
 
     @property
     def recorded_pressure(self) -> np.ndarray:
-        """Everything the receivers have recorded, as ``(channel, sample)``."""
-        if not self._receivers:
-            return np.zeros((0, 0))
-        return np.array([samples for _, samples in self._receivers])
+        """Everything the receivers have recorded, as ``(channel, sample)``.
+
+        Raises:
+            ValueError: If they were added at different steps: :meth:`pressure_recording` reads one.
+        """
+        return table_of_lists([samples for _, samples in self._receivers], "pressure")
+
+    def pressure_recording(self, channel: int) -> np.ndarray:
+        """What one receiver has recorded since it was added."""
+        return channel_of_lists([samples for _, samples in self._receivers], channel)
 
     @property
     def sample_rate(self) -> float:

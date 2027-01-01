@@ -8,6 +8,7 @@ the scheme can be run in an arbitrary fluid without dragging in an air model.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 __all__ = ["Medium", "AIR"]
@@ -28,6 +29,11 @@ class Medium:
 
     sound_speed: float
     density: float
+
+    def __post_init__(self) -> None:
+        for name, value in (("sound_speed", self.sound_speed), ("density", self.density)):
+            if not 0.0 < value < math.inf:
+                raise ValueError(f"{name} must be finite and positive, got {value}")
 
     @property
     def impedance(self) -> float:

@@ -1076,6 +1076,22 @@ The estimate of the time has a fixed cost per step, nearly all of it on a small 
 took 7 to 11 s where 0.1 was announced. The figures come from runs already made on the development machine, with
 others running beside them: an order of magnitude, as before.
 
+### What is given to a solver, and receivers added late
+
+The last findings of the review. A receiver added during a run has a shorter recording, as documented, but reading
+the recordings then crashed in every class. `pressure_recording(channel)` and `velocity_recording(channel)` now
+read one; the table of all of them still exists when they have one length, and says what to call when not.
+
+Signals and masks are copied, so the caller may change them during the run. Refused, and accepted before: a signal
+with a value that is not finite, a point more than one cell out of the grid, a face that does not exist (its wall
+was left closed), a spacing, length, density, sound speed or admittance that is not a sensible number.
+
+A velocity source on the far wall drove the face one cell inside the room. It now drives the wall, in both 2D
+references and both 2D kernels, and in the 3D reference: the result is the mirror image of a piston on the near
+wall. 700 random scenes with sources on the far walls agree between the kernels and the references.
+
+The 45 findings of the review of 2027-01-01 are done.
+
 ### Next
 
 Membranes in the front end.

@@ -241,6 +241,8 @@ src/ac_fdtd/
   scene/          simulations in JSON: read, checked, run, results on disk
   geometry.py     shapes in metres to solid cells and membranes
   membrane.py     cones that the air pushes back
+  inputs.py       signals, masks and faces, checked and copied
+  recordings.py   what the receivers have recorded
   cli.py          the ac-fdtd command
   room.py         the short path: a room, a source, an impulse response
   metrics.py      Schroeder, TR20/TR30, EDT, C50, Sabine, Eyring

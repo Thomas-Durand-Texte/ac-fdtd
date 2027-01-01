@@ -4,7 +4,7 @@ The stable state file: where the project is, what is known to work, what is not 
 and what to do next. [`PROGRESS.md`](PROGRESS.md) is the append-only log of what was measured
 and when; this file is the current picture and gets rewritten.
 
-**Last updated:** after the corrections of the scenes. 1106 tests pass, 18 are skipped, `ruff` clean.
+**Last updated:** after the whole review was corrected. 1153 tests pass, 18 are skipped, `ruff` clean.
 
 ---
 

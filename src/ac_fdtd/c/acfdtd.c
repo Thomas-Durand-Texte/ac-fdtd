@@ -581,9 +581,10 @@ static void zero_rigid_pressure(const acfdtd_scalar *s, int32_t i_start, int32_t
 }
 
 /* The same for some cells only: those written after the solids were zeroed. */
+/* A cell of -1 is none. */
 static void zero_if_solid(REAL *p, const uint8_t *keep, const int64_t *cells, int64_t n) {
     for (int64_t c = 0; c < n; c++)
-        if (keep[cells[c]] == 0) p[cells[c]] = 0;
+        if (cells[c] >= 0 && keep[cells[c]] == 0) p[cells[c]] = 0;
 }
 
 /* The first entry of a wall table at or after a cell. The table is in increasing order. */
@@ -1454,6 +1455,7 @@ static void velocity_row_2d(const void *state, int32_t i) {
             for (int64_t j = 0; j < ny; j++) vx[j] = (vx[j] - c * (p[j] - p[j - ny])) * (gx * cell[j]);
         /* The wall faces are at 0, unless a source has left one moving: the layer damps it. */
         vy[0] *= fx * face[0];
+        vy[ny] *= fx * face[ny];
         if (i == 0)
             for (int64_t j = 0; j < ny; j++) vx[j] *= gx * cell[j];
     } else {
@@ -1470,6 +1472,18 @@ static void velocity_row_2d(const void *state, int32_t i) {
         for (int64_t j = low; j < high; j++) vy[j] *= (REAL)y_open[j];
         for (int64_t j = low; j < high; j++) vx[j] *= (REAL)x_open[j];
     }
+}
+
+/* The far wall across the outer axis, which is above the last row and below none: before the rows, for
+ * the last one reads it. */
+static void drive_far_wall_2d(const acfdtd2d *s) {
+    if (!s->n_pres_velocity) return;
+    if (s->has_layer) {
+        REAL *restrict vx = s->vx + (int64_t)s->nx * s->ny;
+        const REAL gx = s->face[0][s->nx];
+        for (int64_t j = 0; j < s->ny; j++) vx[j] *= gx * s->cell[1][j];
+    }
+    drive_velocity_row_2d(s, s->nx);
 }
 
 /* n cells of the pressure update, with the relaxation states: one plain loop per state, over few
@@ -1555,6 +1569,7 @@ void acfdtd2d_run(acfdtd2d *s, int64_t step_offset) {
 
     for (int64_t step = 0; step < s->n_steps; step++) {
         s->absolute = step_offset + step;
+        drive_far_wall_2d(s);
         run_rows(&plan);
 
         for (int64_t source = 0; source < s->n_sources; source++)
@@ -1591,7 +1606,7 @@ typedef struct {
     REAL pres_coef; /* rho c^2 dt / dx: what one face flux does to a cell */
 
     /* Driven velocity faces and prescribed windows, as ac_fdtd.scalar2d keeps them. A face is the
-     * lower face of one cell: face_lower is -1 on a wall line. face_value holds v^{n-1/2} per face
+     * lower face of one cell: face_lower is -1 on the low wall, face_cell on the far one. face_value holds v^{n-1/2} per face
      * and is read on entry and written every step; face_drive / face_driven are per-step scratch.
      * A window is either a velocity window (kind 0, target = face) or a pressure window (target =
      * flat cell; kind 1, or 2 in the shell). window_added is what holding a cell has added to its last
@@ -1752,13 +1767,14 @@ static void update_velocity_faces_2d(acfdtd2d_scalar *s, int64_t absolute) {
         }
         const int64_t c = s->face_cell[f];
         const int64_t l = s->face_lower[f];
-        const REAL free_value = (l >= 0) ? *value - s->vel_coef * (cur[c] - cur[l]) : *value;
+        const int wall = c < 0 || l < 0; /* no cell beyond it, so no momentum step */
+        const REAL free_value = wall ? *value : *value - s->vel_coef * (cur[c] - cur[l]);
         const REAL new_value = s->face_driven[f] ? s->face_drive[f] : free_value;
         const REAL delta = new_value - free_value;
         *value = new_value;
 
         const REAL amount = s->pres_coef * delta;
-        out[c] += amount / (1 + s->face_a_cell[f]);
+        if (c >= 0) out[c] += amount / (1 + s->face_a_cell[f]);
         if (l >= 0) out[l] -= amount / (1 + s->face_a_lower[f]);
     }
 }

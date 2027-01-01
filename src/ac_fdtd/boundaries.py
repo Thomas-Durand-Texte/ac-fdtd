@@ -54,6 +54,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .grid import Grid
+from .inputs import check_faces
 from .medium import Medium
 
 __all__ = [
@@ -134,6 +135,8 @@ class WallAdmittances:
 
     def __post_init__(self) -> None:
         for face, value in zip(FACES, self.values, strict=True):
+            if not math.isfinite(value):
+                raise ValueError(f"the admittance of wall {face} must be finite, got {value}")
             if value < 0.0:
                 raise ValueError(
                     f"wall {face} has negative admittance {value}: that is a wall that "
@@ -230,10 +233,13 @@ class AbsorbingLayer:
     faces: tuple[tuple[int, int], ...] = FACES
 
     def __post_init__(self) -> None:
-        if self.thickness < 1:
+        check_faces(self.faces, FACES)
+        if not self.thickness >= 1:
             raise ValueError(f"thickness must be at least one cell, got {self.thickness}")
         if not 0.0 < self.target_reflection < 1.0:
             raise ValueError(f"target_reflection must be in (0, 1), got {self.target_reflection}")
+        if not 0.0 < self.order < math.inf:
+            raise ValueError(f"order must be finite and positive, got {self.order}")
 
     def max_damping(self, dx: float, sound_speed: float) -> float:
         """Peak ``sigma`` at the outer face, in 1/s."""

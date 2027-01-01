@@ -300,7 +300,8 @@ class _Job:
             self.scene, document, self.samples = _keep_samples(self.scene, self.folder)
             if self.samples:
                 write_json(self.folder / "scene.json", document)
-            solver, _ = make_solver(self.scene, self.estimate)
+            # Without the geometry: the solver has its own copy of the mask.
+            solver = make_solver(self.scene, self.estimate)[0]
             e = self.estimate
             self.log(f"{self.scene.scheme} in {e.backend}, {e.shape} cells, {self.steps} steps")
             state, message = self._advance(solver)

@@ -34,6 +34,43 @@ _N_DIMENSIONS = 3
 _INDEX_TOLERANCE = 1e-6
 
 
+#: How far out of the grid a point may be, in cells. A room is rounded to whole cells, so a point on
+#: the far wall asked may be half a cell beyond the one simulated. Further is a mistake.
+_BEYOND = 1.0
+
+
+def containing_cell(point: tuple[float, ...], shape: tuple[int, ...], dx: float) -> tuple[int, ...]:
+    """The cell of a point, on a grid of two or three axes; see :meth:`Grid.cell_index`."""
+    cells = []
+    for coordinate, count in zip(point, shape, strict=True):
+        place = coordinate / dx
+        # `not ... <=`, so that a NaN is refused too.
+        if not -_BEYOND - _INDEX_TOLERANCE <= place <= count + _BEYOND + _INDEX_TOLERANCE:
+            lengths = ", ".join(f"{n * dx:g}" for n in shape)
+            raise ValueError(f"the point {tuple(point)} is outside the grid of {lengths} m")
+        cells.append(int(min(max(math.floor(place + _INDEX_TOLERANCE), 0), count - 1)))
+    return tuple(cells)
+
+
+def driven_face(
+    point: tuple[float, ...], shape: tuple[int, ...], dx: float, axis: int
+) -> tuple[int, ...]:
+    """The face of a point; see :meth:`Grid.face_index`."""
+    face = list(containing_cell(point, shape, dx))
+    if point[axis] / dx + _INDEX_TOLERANCE >= shape[axis]:
+        face[axis] = shape[axis]
+    return tuple(face)
+
+
+def counts_of(lengths: tuple[float, ...], dx: float) -> tuple[int, ...]:
+    """Whole cells along each length, to the nearest and at least one."""
+    if not 0.0 < dx < math.inf:
+        raise ValueError(f"dx must be finite and positive, got {dx}")
+    if not all(0.0 < length < math.inf for length in lengths):
+        raise ValueError(f"lengths must be finite and positive, got {lengths}")
+    return tuple(max(1, round(length / dx)) for length in lengths)
+
+
 def max_stable_time_step(dx: float, sound_speed: float) -> float:
     """Largest time step the explicit staggered scheme is stable at, in seconds.
 
@@ -62,15 +99,15 @@ class Grid:
     requested_lengths: tuple[float, float, float] | None = None
 
     def __post_init__(self) -> None:
-        if self.dx <= 0.0:
-            raise ValueError(f"dx must be positive, got {self.dx}")
+        if not 0.0 < self.dx < math.inf:
+            raise ValueError(f"dx must be finite and positive, got {self.dx}")
         if min(self.nx, self.ny, self.nz) < 1:
             raise ValueError(f"cell counts must be >= 1, got {self.shape}")
 
     @classmethod
     def from_lengths(cls, lengths: tuple[float, float, float], dx: float) -> Grid:
         """Grid covering a room of the given dimensions, rounding each axis to whole cells."""
-        counts = tuple(max(1, round(length / dx)) for length in lengths)
+        counts = counts_of(lengths, dx)
         return cls(dx=dx, nx=counts[0], ny=counts[1], nz=counts[2], requested_lengths=lengths)
 
     @classmethod
@@ -88,9 +125,9 @@ class Grid:
         direction of propagation, and the honest number for a given target comes from measuring
         the dispersion rather than from this default.
         """
-        if max_frequency <= 0.0:
+        if not max_frequency > 0.0:
             raise ValueError(f"max_frequency must be positive, got {max_frequency}")
-        if points_per_wavelength <= 0.0:
+        if not points_per_wavelength > 0.0:
             raise ValueError(f"points_per_wavelength must be positive, got {points_per_wavelength}")
         dx = sound_speed / (points_per_wavelength * max_frequency)
         return cls.from_lengths(lengths, dx)
@@ -132,7 +169,8 @@ class Grid:
         """Index of the cell containing ``point``, clipped to the grid.
 
         Clipping rather than raising is deliberate: a source nominally *on* a wall is a normal
-        request, and ``x = Lx`` would otherwise fall one cell outside.
+        request, and ``x = Lx`` would otherwise fall one cell outside. A point more than one
+        cell out of the grid is refused.
 
         The tolerance is not cosmetic. ``1.2 / 0.01`` is ``119.99999999999999`` in binary
         floating point, so a plain floor puts a point on a cell boundary in the cell below —
@@ -141,10 +179,14 @@ class Grid:
         7 % amplitude error in a free-field comparison and looked like a physics problem.
         Snapping within a millionth of a cell removes the whole class of surprise.
         """
-        return tuple(
-            int(min(max(math.floor(coordinate / self.dx + _INDEX_TOLERANCE), 0), count - 1))
-            for coordinate, count in zip(point, self.shape, strict=True)
-        )
+        return containing_cell(point, self.shape, self.dx)
+
+    def face_index(self, point: tuple[float, float, float], axis: int) -> tuple[int, int, int]:
+        """Index of the face across ``axis`` that a velocity source at ``point`` drives.
+
+        It is the lower face of the cell of the point; for a point on the far wall, the wall.
+        """
+        return driven_face(point, self.shape, self.dx, axis)
 
     def cell_centres(self, axis: int) -> np.ndarray:
         """Coordinates of the cell centres along one axis, in metres."""

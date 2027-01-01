@@ -67,7 +67,9 @@ from .air import AirAbsorption
 from .boundaries2d import WallAdmittances2D, wall_update_coefficients_2d
 from .cpml2d import AbsorbingBoundary2D, cpml_axis_profiles, refuse_oversized_layer
 from .grid2d import Grid2D, max_stable_time_step_2d
+from .inputs import first_step, signal_samples, solid_mask
 from .medium import AIR, Medium
+from .recordings import channel_of_lists, table_of_lists
 from .three_level import HeldNode, hold, refuse_after_start, release, source_increments
 
 __all__ = ["ScalarFDTD2D"]
@@ -81,15 +83,15 @@ class _VelocityFace:
     order; where windows overlap, the one added later wins, as in the reference. ``closed`` is set
     when a rigid obstacle touches an interior face: the reference masks such a face to zero every
     step, so it is silent and stays at zero. ``a_cell`` and ``a_lower`` are the locally-reacting
-    wall coefficients of the two cells the face separates (zero off the wall ring; ``a_lower`` is
-    unused on a wall line, where ``lower`` is ``None``).
+    wall coefficients of the two cells the face separates (zero off the wall ring). On a wall line
+    there is one cell only: ``lower`` is ``None`` on the low wall, and ``cell`` on the far one.
     """
 
     __slots__ = ("cell", "lower", "closed", "a_cell", "a_lower", "value", "windows")
 
     def __init__(
         self,
-        cell: tuple[int, int],
+        cell: tuple[int, int] | None,
         lower: tuple[int, int] | None,
         closed: bool,
         a_cell: np.floating,
@@ -187,11 +189,7 @@ class ScalarFDTD2D:
         self._x_open: np.ndarray | None = None
         self._y_open: np.ndarray | None = None
         if rigid_cells is not None:
-            rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
-            if rigid.shape != grid.shape:
-                raise ValueError(
-                    f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
-                )
+            rigid = solid_mask(rigid_cells, grid.shape)
             self._rigid_cells = rigid
             self._x_open = ~(rigid[:-1, :] | rigid[1:, :])
             self._y_open = ~(rigid[:, :-1] | rigid[:, 1:])
@@ -253,7 +251,7 @@ class ScalarFDTD2D:
         self._held: list[HeldNode] = []
         # v^{-1/2} of an initial state, until the first step: for the probes and the driven faces.
         self._start_velocity: list[np.ndarray] | None = None
-        # Driven velocity faces, keyed by (axis, cell whose lower face it is). Insertion order is
+        # Driven velocity faces, keyed by (axis, index in the velocity grid). Insertion order is
         # the order the corrections are applied in, so the compiled kernel can follow it exactly.
         self._faces: dict[tuple[int, tuple[int, int]], _VelocityFace] = {}
 
@@ -384,6 +382,8 @@ class ScalarFDTD2D:
         of the absorbing shell. The lower face of a boundary cell is the
         rigid wall line, which is always zero, and so is a face of a solid cell, absorbing or not.
         """
+        if axis not in (0, 1):
+            raise ValueError(f"a velocity receiver needs axis in (0, 1), got {axis!r}")
         index = self.grid.cell_index(point)
         if not (self._reads_shell(index, axis) or (axis, index) in self._faces):
             refuse_after_start(self.step_index, "add a velocity receiver")
@@ -397,10 +397,18 @@ class ScalarFDTD2D:
 
     @property
     def recorded_velocity(self) -> np.ndarray:
-        """Everything the velocity receivers have recorded, as ``(channel, sample)``."""
-        if not self._velocity_receivers:
-            return np.zeros((0, 0))
-        return np.array([samples for _, _, _, samples in self._velocity_receivers])
+        """Everything the velocity receivers have recorded, as ``(channel, sample)``.
+
+        Raises:
+            ValueError: If they were added at different steps: :meth:`velocity_recording` reads one.
+        """
+        return table_of_lists(
+            [samples for _, _, _, samples in self._velocity_receivers], "velocity"
+        )
+
+    def velocity_recording(self, channel: int) -> np.ndarray:
+        """What one velocity receiver has recorded since it was added."""
+        return channel_of_lists([samples for _, _, _, samples in self._velocity_receivers], channel)
 
     # -- construction API (the subset shared with AcousticFDTD2D) --------------------------
     def set_initial_pressure(self, field: np.ndarray) -> None:
@@ -446,7 +454,7 @@ class ScalarFDTD2D:
         ``p^n -> p^{n+1}``. Soft (added, not overwritten), so it does not scatter returning waves.
         """
         index = self.grid.cell_index(point)
-        samples = np.array(signal, dtype=self.dtype)
+        samples = signal_samples(signal, self.dtype)
         in_shell = self._cpml and bool(self._shell[index])
         increments = source_increments(samples, self.step_index, in_shell)
         self._sources.append((index, samples, self.step_index, increments))
@@ -464,12 +472,12 @@ class ScalarFDTD2D:
         The contract of :meth:`ac_fdtd.scheme2d.AcousticFDTD2D.add_prescribed_source`. A pressure
         source holds the cell at ``signal`` (Pa). A velocity source drives the component ``axis`` on
         the lower face of the cell containing ``point`` (m/s), so a cell on the x_min (or y_min)
-        wall drives the wall line itself. A driven face keeps one stored value, folded into the two
-        cells it separates; see :meth:`_update_velocity_faces` for the derivation.
+        wall drives the wall line itself, as a point on the far wall does. A driven face keeps one
+        stored value, folded into the two cells it separates; see :meth:`_update_velocity_faces`
+        for the derivation.
         """
-        if start < 0:
-            raise ValueError(f"start must be non-negative, got {start}")
-        samples = np.array(signal, dtype=self.dtype)
+        start = first_step(start)
+        samples = signal_samples(signal, self.dtype)
         cell = self.grid.cell_index(point)
         if kind == "pressure":
             if axis is not None:
@@ -483,24 +491,26 @@ class ScalarFDTD2D:
                 # The relaxed update rebuilds the divergence from the pressure levels, which a
                 # driven face breaks; the combination is refused rather than silently wrong.
                 raise ValueError("velocity sources cannot be combined with air_absorption here")
-            lower = self._lower_cell(cell, axis)
-            if self._cpml and (self._shell[cell] or (lower is not None and self._shell[lower])):
+            face = self.grid.face_index(point, axis)
+            if self._cpml and any(self._shell[side] for side in self._cells_beside(face, axis)):
                 raise ValueError(
                     "a velocity source on a face bordering the absorbing shell is not supported "
                     "(no reference has a CPML plus a driven face)"
                 )
-            self._velocity_face(axis, cell).windows.append((start, samples))
+            self._velocity_face(axis, face).windows.append((start, samples))
         else:
             raise ValueError(f"kind must be 'pressure' or 'velocity', got {kind!r}")
 
-    @staticmethod
-    def _lower_cell(cell: tuple[int, int], axis: int) -> tuple[int, int] | None:
-        """The cell below ``cell`` along ``axis``, or ``None`` on a wall line."""
-        if cell[axis] == 0:
-            return None
-        below = list(cell)
+    def _cells_beside(self, face: tuple[int, int], axis: int) -> list[tuple[int, int]]:
+        """The cells a face separates, the upper one first; a wall line has only one."""
+        below = list(face)
         below[axis] -= 1
-        return (below[0], below[1])
+        beside = []
+        if face[axis] < self.grid.shape[axis]:
+            beside.append(face)
+        if below[axis] >= 0:
+            beside.append((below[0], below[1]))
+        return beside
 
     def _wall_coefficient(self, cell: tuple[int, int]) -> np.floating:
         """The wall coefficient ``a`` of ``cell``: zero off the wall ring.
@@ -512,9 +522,9 @@ class ScalarFDTD2D:
         hits = np.flatnonzero(self._wall_indices == flat)
         return self._wall_a[hits[0]] if hits.size else self.dtype.type(0.0)
 
-    def _velocity_face(self, axis: int, cell: tuple[int, int]) -> _VelocityFace:
-        """The driven face below ``cell`` along ``axis``, created at rest on first use."""
-        key = (axis, cell)
+    def _velocity_face(self, axis: int, index: tuple[int, int]) -> _VelocityFace:
+        """A driven face across ``axis``, by its index, created at rest on first use."""
+        key = (axis, index)
         face = self._faces.get(key)
         if face is None:
             if self.step_index > 0:
@@ -525,20 +535,19 @@ class ScalarFDTD2D:
                 )
             value = self.dtype.type(0.0)
             if self._start_velocity is not None:
-                value = self._start_velocity[axis][cell]
-            lower = self._lower_cell(cell, axis)
-            closed = False
-            a_lower = self.dtype.type(0.0)
-            if lower is not None:
-                a_lower = self._wall_coefficient(lower)
-                if self._rigid_cells is not None:
-                    closed = bool(self._rigid_cells[cell] or self._rigid_cells[lower])
+                value = self._start_velocity[axis][index]
+            beside = self._cells_beside(index, axis)
+            cell = index if index in beside else None
+            lower = beside[-1] if beside[-1] != index else None
+            zero = self.dtype.type(0.0)
+            # On the low wall the cell is zeroed with the other solids, and the value is kept.
+            closed = self._rigid_cells is not None and lower is not None
             face = _VelocityFace(
                 cell,
                 lower,
-                closed,
-                self._wall_coefficient(cell),
-                a_lower,
+                closed and any(bool(self._rigid_cells[side]) for side in beside),
+                zero if cell is None else self._wall_coefficient(cell),
+                zero if lower is None else self._wall_coefficient(lower),
                 value,
             )
             self._faces[key] = face
@@ -551,10 +560,16 @@ class ScalarFDTD2D:
 
     @property
     def recorded_pressure(self) -> np.ndarray:
-        """Everything the receivers have recorded, as ``(channel, sample)``."""
-        if not self._receivers:
-            return np.zeros((0, 0))
-        return np.array([samples for _, samples in self._receivers])
+        """Everything the receivers have recorded, as ``(channel, sample)``.
+
+        Raises:
+            ValueError: If they were added at different steps: :meth:`pressure_recording` reads one.
+        """
+        return table_of_lists([samples for _, samples in self._receivers], "pressure")
+
+    def pressure_recording(self, channel: int) -> np.ndarray:
+        """What one receiver has recorded since it was added."""
+        return channel_of_lists([samples for _, samples in self._receivers], channel)
 
     # -- the kernel ------------------------------------------------------------------------
     def _laplacian(self, p: np.ndarray) -> np.ndarray:
@@ -623,7 +638,7 @@ class ScalarFDTD2D:
                 face.value = self.dtype.type(0.0)
                 continue
             cell = face.cell
-            if face.lower is None:
+            if cell is None or face.lower is None:  # a wall line
                 free = face.value
             else:
                 free = face.value - self._momentum_coefficient * (p[cell] - p[face.lower])
@@ -632,7 +647,8 @@ class ScalarFDTD2D:
             delta = new - free
             face.value = new
             amount = self._pressure_coefficient * delta
-            p_new[cell] += amount / (1.0 + face.a_cell)
+            if cell is not None:
+                p_new[cell] += amount / (1.0 + face.a_cell)
             if face.lower is not None:
                 p_new[face.lower] -= amount / (1.0 + face.a_lower)
 

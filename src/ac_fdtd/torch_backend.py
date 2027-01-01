@@ -55,8 +55,10 @@ from .boundaries import (
     wall_update_coefficients,
 )
 from .grid import Grid, max_stable_time_step
+from .inputs import signal_samples, solid_mask
 from .medium import AIR, Medium
 from .membrane import MembraneDriver, MembraneFaces, MembraneRecord, membrane_force
+from .recordings import channel_of_chunks, table_of_chunks
 from .scheme import AcousticFDTD
 
 __all__ = ["TorchAcousticFDTD", "available_devices", "synchronize"]
@@ -158,7 +160,7 @@ class TorchAcousticFDTD:
 
         self._sources: list[tuple[int, torch.Tensor]] = []
         self._receiver_indices: list[int] = []
-        self._recording: torch.Tensor | None = None
+        self._recordings: list[torch.Tensor] = []  # one per run, of all the receivers there were
 
         indices, coefficient = wall_update_coefficients(grid, medium, self.dt, self.walls)
         self._wall_indices = torch.as_tensor(indices, device=device, dtype=torch.long)
@@ -216,11 +218,7 @@ class TorchAcousticFDTD:
         self._rigid_cells: np.ndarray | None = None
         self._open: list[torch.Tensor] = []
         if rigid_cells is not None:
-            rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
-            if rigid.shape != grid.shape:
-                raise ValueError(
-                    f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
-                )
+            rigid = solid_mask(rigid_cells, grid.shape)
             self._rigid_cells = rigid
             self._solid = torch.tensor(rigid, device=device)
             self._open = [
@@ -250,9 +248,9 @@ class TorchAcousticFDTD:
         scalar crossing the bus per step would serialise the whole run against it.
         """
         flat = int(np.ravel_multi_index(self.grid.cell_index(point), self.grid.shape))
-        self._sources.append(
-            (flat, torch.as_tensor(np.asarray(signal), device=self.device, dtype=self.dtype))
-        )
+        # In the precision of the field on the host already: what is finite there stays so.
+        samples = signal_samples(signal, np.dtype(str(self.dtype).removeprefix("torch.")))
+        self._sources.append((flat, torch.as_tensor(samples, device=self.device)))
 
     def add_membrane(self, faces: MembraneFaces, driver: MembraneDriver) -> int:
         """As :meth:`ac_fdtd.scheme.AcousticFDTD.add_membrane`, above all in this: **the driver must
@@ -288,34 +286,41 @@ class TorchAcousticFDTD:
 
     @property
     def recorded_pressure(self) -> np.ndarray:
-        """Everything recorded so far, as ``(channel, sample)`` on the host."""
-        if self._recording is None:
-            return np.zeros((len(self._receiver_indices), 0))
-        return self._recording.detach().cpu().numpy()
+        """Everything the receivers have recorded, as ``(channel, sample)`` on the host.
+
+        Raises:
+            ValueError: If they were added at different steps: :meth:`pressure_recording` reads one.
+        """
+        count = len(self._receiver_indices)
+        if self._recordings and all(len(chunk) == count for chunk in self._recordings):
+            # Joined on the device, to cross to the host once.
+            self._recordings = [torch.cat(self._recordings, dim=1)]
+        return table_of_chunks(self._on_host(), count, np.float64, "pressure")
+
+    def pressure_recording(self, channel: int) -> np.ndarray:
+        """What one receiver has recorded since it was added."""
+        count = len(self._receiver_indices)
+        return channel_of_chunks(self._on_host(), count, channel, np.float64)
+
+    def _on_host(self) -> list[np.ndarray]:
+        return [chunk.detach().cpu().numpy() for chunk in self._recordings]
 
     def run(self, n_steps: int) -> None:
-        """Advance ``n_steps``, growing the recording buffer once rather than per step."""
-        if self._receiver_indices:
-            addition = torch.zeros(
-                (len(self._receiver_indices), n_steps), device=self.device, dtype=self.dtype
-            )
-            self._recording = (
-                addition
-                if self._recording is None
-                else torch.cat((self._recording, addition), dim=1)
-            )
-            offset = self._recording.shape[1] - n_steps
-            indices = torch.as_tensor(self._receiver_indices, device=self.device, dtype=torch.long)
-        for local_step in range(n_steps):
-            try:
+        """Advance ``n_steps``, making room for the recordings once rather than per step."""
+        receivers = len(self._receiver_indices)
+        recording = torch.zeros((receivers, max(n_steps, 0)), device=self.device, dtype=self.dtype)
+        indices = torch.as_tensor(self._receiver_indices, device=self.device, dtype=torch.long)
+        done = 0
+        try:
+            for _ in range(n_steps):
                 self._step()
-            except BaseException:
-                # A driver that raised, or Ctrl-C: drop the samples that were never computed.
-                if self._receiver_indices:
-                    self._recording = self._recording[:, : offset + local_step]
-                raise
-            if self._receiver_indices:
-                self._recording[:, offset + local_step] = self.p.view(-1)[indices]
+                if receivers:
+                    recording[:, done] = self.p.view(-1)[indices]
+                done += 1
+        finally:
+            # A driver that raised, or Ctrl-C: without the samples that were never computed.
+            if receivers and done:
+                self._recordings.append(recording[:, :done])
 
     def step(self) -> None:
         """Advance one time step, recorded like the others."""

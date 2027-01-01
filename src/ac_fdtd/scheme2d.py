@@ -29,7 +29,9 @@ from .boundaries2d import (
     wall_update_coefficients_2d,
 )
 from .grid2d import Grid2D, max_stable_time_step_2d
+from .inputs import first_step, signal_samples, solid_mask
 from .medium import AIR, Medium
+from .recordings import channel_of_lists, table_of_lists
 
 __all__ = ["AcousticFDTD2D"]
 
@@ -183,11 +185,7 @@ class AcousticFDTD2D:
         self._vx_open: np.ndarray | None = None
         self._vy_open: np.ndarray | None = None
         if rigid_cells is not None:
-            rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
-            if rigid.shape != grid.shape:
-                raise ValueError(
-                    f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
-                )
+            rigid = solid_mask(rigid_cells, grid.shape)
             self._rigid_cells = rigid
             self._vx_open = np.ones(grid.velocity_shape(0), dtype=bool)
             self._vx_open[1:-1, :] = ~(rigid[:-1, :] | rigid[1:, :])
@@ -216,7 +214,7 @@ class AcousticFDTD2D:
         it adds to the field rather than overwriting it, so it does not scatter returning waves.
         """
         index = self.grid.cell_index(point)
-        self._sources.append((index, np.asarray(signal, dtype=self.dtype)))
+        self._sources.append((index, signal_samples(signal, self.dtype)))
 
     def add_prescribed_source(
         self,
@@ -231,13 +229,13 @@ class AcousticFDTD2D:
         The hard counterpart to :meth:`add_volume_source`, with identical semantics and timing to
         :meth:`ac_fdtd.scheme.AcousticFDTD.add_prescribed_source`: inside ``[start, start+len)`` the
         node is overwritten after its update (velocity before the pressure update that reads it,
-        pressure last), and outside it the equations take over. A velocity source on a wall line the
+        pressure last), and outside it the equations take over. A point on the far wall drives the
+        wall, :meth:`Grid2D.face_index`. A velocity source on a wall line the
         interior update never touches persists as set — the driven-wall / piston case, which is how
         a 2D "loudspeaker" line is built.
         """
-        if start < 0:
-            raise ValueError(f"start must be non-negative, got {start}")
-        samples = np.asarray(signal, dtype=self.dtype)
+        start = first_step(start)
+        samples = signal_samples(signal, self.dtype)
         index = self.grid.cell_index(point)
         if kind == "pressure":
             if axis is not None:
@@ -246,7 +244,8 @@ class AcousticFDTD2D:
         elif kind == "velocity":
             if axis not in (0, 1):
                 raise ValueError(f"velocity source needs axis in (0, 1), got {axis!r}")
-            self._prescribed_velocity.append((axis, index, start, samples))
+            face = self.grid.face_index(point, axis)
+            self._prescribed_velocity.append((axis, face, start, samples))
         else:
             raise ValueError(f"kind must be 'pressure' or 'velocity', got {kind!r}")
 
@@ -262,10 +261,16 @@ class AcousticFDTD2D:
 
     @property
     def recorded_pressure(self) -> np.ndarray:
-        """Everything the receivers have recorded, as ``(channel, sample)``."""
-        if not self._receivers:
-            return np.zeros((0, 0))
-        return np.array([samples for _, samples in self._receivers])
+        """Everything the receivers have recorded, as ``(channel, sample)``.
+
+        Raises:
+            ValueError: If they were added at different steps: :meth:`pressure_recording` reads one.
+        """
+        return table_of_lists([samples for _, samples in self._receivers], "pressure")
+
+    def pressure_recording(self, channel: int) -> np.ndarray:
+        """What one receiver has recorded since it was added."""
+        return channel_of_lists([samples for _, samples in self._receivers], channel)
 
     @property
     def sample_rate(self) -> float:

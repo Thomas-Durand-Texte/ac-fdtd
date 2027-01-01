@@ -25,7 +25,6 @@ import ctypes
 import functools
 import hashlib
 import math
-import operator
 import os
 import platform
 import subprocess
@@ -48,8 +47,11 @@ from .cpml import AbsorbingBoundary, cpml_axis_profiles_3d
 from .cpml2d import AbsorbingBoundary2D, cpml_axis_profiles, refuse_oversized_layer
 from .grid import Grid, max_stable_time_step
 from .grid2d import Grid2D, max_stable_time_step_2d
+from .inputs import first_step, signal_samples, solid_mask
 from .medium import AIR, Medium
 from .membrane import MembraneDriver, MembraneFaces, MembraneRecord, membrane_force
+from .recordings import channel_of_chunks, table_of_chunks
+from .scalar2d import ScalarFDTD2D
 from .scheme import AcousticFDTD
 from .three_level import refuse_after_start, source_increments
 
@@ -200,14 +202,6 @@ def build_report() -> dict[str, object]:
         "flags": list(_BASE_FLAGS),
         "threads": int(library.acfdtd_thread_count()),
     }
-
-
-def _signal(signal: np.ndarray, dtype: np.dtype) -> np.ndarray:
-    """The samples of a source, as a copy: the caller may use the array again."""
-    samples = np.array(signal, dtype=dtype)
-    if samples.ndim != 1:
-        raise ValueError(f"a signal has one dimension, this one has the shape {samples.shape}")
-    return samples
 
 
 def _check_field(name: str, field: np.ndarray, shape: tuple[int, ...], dtype: np.dtype) -> None:
@@ -672,11 +666,7 @@ class CAcousticFDTD(_MembraneHost):
         # Placeholders, never read: they only keep the struct pointers valid.
         self._open, self._p_keep = [np.ones(1, dtype=np.uint8)] * 3, np.ones(1, dtype=np.uint8)
         if rigid_cells is not None:
-            rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
-            if rigid.shape != grid.shape:
-                raise ValueError(
-                    f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
-                )
+            rigid = solid_mask(rigid_cells, grid.shape)
             self._rigid_cells = rigid
             self._open, self._p_keep = _solid_masks(rigid)
             self._solid_span = _solid_spans(rigid)
@@ -717,7 +707,7 @@ class CAcousticFDTD(_MembraneHost):
         means anyway.
         """
         flat = int(np.ravel_multi_index(self.grid.cell_index(point), self.grid.shape))
-        signal = _signal(signal, self.dtype)
+        signal = signal_samples(signal, self.dtype)
         length = max(self._source_signal.shape[1], signal.size)
 
         padded = np.zeros((self._source_signal.shape[0] + 1, length), dtype=self.dtype)
@@ -744,10 +734,16 @@ class CAcousticFDTD(_MembraneHost):
 
     @property
     def recorded_pressure(self) -> np.ndarray:
-        """Everything recorded so far, as ``(channel, sample)``."""
-        if not self._recordings:
-            return np.zeros((self._receiver_index.size, 0))
-        return np.concatenate(self._recordings, axis=1)
+        """Everything the receivers have recorded, as ``(channel, sample)``.
+
+        Raises:
+            ValueError: If they were added at different steps: :meth:`pressure_recording` reads one.
+        """
+        return table_of_chunks(self._recordings, self._receiver_index.size, self.dtype, "pressure")
+
+    def pressure_recording(self, channel: int) -> np.ndarray:
+        """What one receiver has recorded since it was added."""
+        return channel_of_chunks(self._recordings, self._receiver_index.size, channel, self.dtype)
 
     def _pointer(self, array: np.ndarray):
         real = ctypes.c_double if self.dtype == np.float64 else ctypes.c_float
@@ -941,11 +937,7 @@ class CAcousticFDTD2D:
             self._p_keep = np.ones(1, dtype=np.uint8)
             self._solid_span = np.zeros(2, dtype=np.int32)
         else:
-            rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
-            if rigid.shape != grid.shape:
-                raise ValueError(
-                    f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
-                )
+            rigid = solid_mask(rigid_cells, grid.shape)
             vx_open = np.ones(grid.velocity_shape(0), dtype=np.uint8)
             vx_open[1:-1, :] = ~(rigid[:-1, :] | rigid[1:, :])
             vy_open = np.ones(grid.velocity_shape(1), dtype=np.uint8)
@@ -979,7 +971,7 @@ class CAcousticFDTD2D:
     def add_volume_source(self, point: tuple[float, float], signal: np.ndarray) -> None:
         """Add a volume-velocity source; signals are zero-padded to a common length, as in 3D."""
         flat = int(np.ravel_multi_index(self.grid.cell_index(point), self.grid.shape))
-        signal = _signal(signal, self.dtype)
+        signal = signal_samples(signal, self.dtype)
         length = max(self._source_signal.shape[1], signal.size)
 
         padded = np.zeros((self._source_signal.shape[0] + 1, length), dtype=self.dtype)
@@ -1009,10 +1001,8 @@ class CAcousticFDTD2D:
         index is into the pressure field or the chosen velocity grid, computed here so the kernel
         just writes it.
         """
-        start = operator.index(start)  # a step, so a whole number
-        if start < 0:
-            raise ValueError(f"start must be non-negative, got {start}")
-        samples = _signal(signal, self.dtype)
+        start = first_step(start)
+        samples = signal_samples(signal, self.dtype)
         cell = self.grid.cell_index(point)
         if kind == "pressure":
             if axis is not None:
@@ -1022,16 +1012,24 @@ class CAcousticFDTD2D:
         elif kind == "velocity":
             if axis not in (0, 1):
                 raise ValueError(f"velocity source needs axis in (0, 1), got {axis!r}")
-            flat = int(np.ravel_multi_index(cell, self.grid.velocity_shape(axis)))
+            face = self.grid.face_index(point, axis)
+            flat = int(np.ravel_multi_index(face, self.grid.velocity_shape(axis)))
             self._velocity_sources.append((axis, flat, start, samples))
         else:
             raise ValueError(f"kind must be 'pressure' or 'velocity', got {kind!r}")
 
     @property
     def recorded_pressure(self) -> np.ndarray:
-        if not self._recordings:
-            return np.zeros((self._receiver_index.size, 0))
-        return np.concatenate(self._recordings, axis=1)
+        """Everything the receivers have recorded, as ``(channel, sample)``.
+
+        Raises:
+            ValueError: If they were added at different steps: :meth:`pressure_recording` reads one.
+        """
+        return table_of_chunks(self._recordings, self._receiver_index.size, self.dtype, "pressure")
+
+    def pressure_recording(self, channel: int) -> np.ndarray:
+        """What one receiver has recorded since it was added."""
+        return channel_of_chunks(self._recordings, self._receiver_index.size, channel, self.dtype)
 
     def _pointer(self, array: np.ndarray):
         real = ctypes.c_double if self.dtype == np.float64 else ctypes.c_float
@@ -1073,7 +1071,7 @@ class CAcousticFDTD2D:
         row_of = [index // (ny + axis) for axis, index, _, _ in self._velocity_sources]
         by_row = sorted(range(len(row_of)), key=row_of.__getitem__)
         velocity_sources = [self._velocity_sources[k] for k in by_row]
-        pv_row = np.searchsorted(np.sort(row_of), np.arange(self.grid.nx + 1)).astype(np.int64)
+        pv_row = np.searchsorted(np.sort(row_of), np.arange(self.grid.nx + 2)).astype(np.int64)
         pv_axis = np.array([a for a, _, _, _ in velocity_sources], dtype=np.int32)
         pv_index = np.array([i for _, i, _, _ in velocity_sources], dtype=np.int64)
         pv_start = np.array([s for _, _, s, _ in velocity_sources], dtype=np.int64)
@@ -1250,11 +1248,7 @@ class CScalarFDTD(_MembraneHost):
         self._has_rigid = False
         self._rigid_cells: np.ndarray | None = None
         if rigid_cells is not None:
-            rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
-            if rigid.shape != grid.shape:
-                raise ValueError(
-                    f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
-                )
+            rigid = solid_mask(rigid_cells, grid.shape)
             self._rigid_cells = rigid
             if rigid.any():
                 self._has_rigid = True
@@ -1439,7 +1433,9 @@ class CScalarFDTD(_MembraneHost):
         cell = self.grid.cell_index(point)
         flat = self._flat(cell)
         in_shell = bool(self._in_shell(np.array([flat]))[0])
-        increments = source_increments(_signal(signal, self.dtype), self.step_index, in_shell)
+        increments = source_increments(
+            signal_samples(signal, self.dtype), self.step_index, in_shell
+        )
         self._sources.append((flat, increments))
 
     def add_membrane(self, faces: MembraneFaces, driver: MembraneDriver) -> int:
@@ -1483,6 +1479,8 @@ class CScalarFDTD(_MembraneHost):
         as :meth:`ac_fdtd.scalar.ScalarFDTD.add_velocity_receiver` does; zero on a lower
         wall and on a face of a solid cell, the membrane's own velocity on its faces, and the
         stored one on a face of the absorbing shell. Anywhere else, before the first step only."""
+        if axis not in (0, 1, 2):
+            raise ValueError(f"a velocity receiver needs axis in (0, 1, 2), got {axis!r}")
         cell = self.grid.cell_index(point)
         lower = -1  # the kernel records 0 for it
         if cell[axis] > 0:
@@ -1516,19 +1514,37 @@ class CScalarFDTD(_MembraneHost):
 
     @property
     def recorded_pressure(self) -> np.ndarray:
-        if not self._receivers:
+        """Everything the receivers have recorded, as ``(channel, sample)``.
+
+        Raises:
+            ValueError: If they were added at different steps: :meth:`pressure_recording` reads one.
+        """
+        if not len(self._receivers):
             return np.zeros((0, 0))
-        if not self._recordings:
-            return np.zeros((len(self._receivers), 0), dtype=self.dtype)
-        return np.concatenate(self._recordings, axis=1)
+        return table_of_chunks(self._recordings, len(self._receivers), self.dtype, "pressure")
+
+    def pressure_recording(self, channel: int) -> np.ndarray:
+        """What one receiver has recorded since it was added."""
+        return channel_of_chunks(self._recordings, len(self._receivers), channel, self.dtype)
 
     @property
     def recorded_velocity(self) -> np.ndarray:
-        if not self._velocity_probes:
+        """Everything the velocity receivers have recorded, as ``(channel, sample)``.
+
+        Raises:
+            ValueError: If they were added at different steps: :meth:`velocity_recording` reads one.
+        """
+        if not len(self._velocity_probes):
             return np.zeros((0, 0))
-        if not self._velocity_recordings:
-            return np.zeros((len(self._velocity_probes), 0))
-        return np.concatenate(self._velocity_recordings, axis=1)
+        return table_of_chunks(
+            self._velocity_recordings, len(self._velocity_probes), self.dtype, "velocity"
+        )
+
+    def velocity_recording(self, channel: int) -> np.ndarray:
+        """What one receiver has recorded since it was added."""
+        return channel_of_chunks(
+            self._velocity_recordings, len(self._velocity_probes), channel, self.dtype
+        )
 
     @property
     def previous(self) -> np.ndarray:
@@ -1748,11 +1764,7 @@ class CScalarFDTD2D:
         self._p_keep = np.ones(1, dtype=np.uint8)
         self._solid_span = np.zeros(2, dtype=np.int32)
         if rigid_cells is not None:
-            rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
-            if rigid.shape != grid.shape:
-                raise ValueError(
-                    f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
-                )
+            rigid = solid_mask(rigid_cells, grid.shape)
             self._rigid = rigid
             self._has_rigid = bool(rigid.any())
             if self._has_rigid:
@@ -1870,7 +1882,7 @@ class CScalarFDTD2D:
 
     def add_volume_source(self, point: tuple[float, float], signal: np.ndarray) -> None:
         cell = self.grid.cell_index(point)
-        samples = _signal(signal, self.dtype)
+        samples = signal_samples(signal, self.dtype)
         increments = source_increments(samples, self.step_index, self._in_shell(cell))
         self._sources.append((cell, increments))
 
@@ -1888,10 +1900,8 @@ class CScalarFDTD2D:
         the cell containing ``point`` along ``axis``. The stored face values and the windows are
         carried across :meth:`run` calls, so a run can be split anywhere.
         """
-        start = operator.index(start)  # a step, so a whole number
-        if start < 0:
-            raise ValueError(f"start must be non-negative, got {start}")
-        samples = _signal(signal, self.dtype)
+        start = first_step(start)
+        samples = signal_samples(signal, self.dtype)
         cell = self.grid.cell_index(point)
         if kind == "pressure":
             if axis is not None:
@@ -1902,15 +1912,14 @@ class CScalarFDTD2D:
         elif kind == "velocity":
             if axis not in (0, 1):
                 raise ValueError(f"velocity source needs axis in (0, 1), got {axis!r}")
+            face = self.grid.face_index(point, axis)
             if self.absorbing_boundary is not None:
-                below = list(cell)
-                below[axis] -= 1
-                if self._in_shell(cell) or (cell[axis] > 0 and self._in_shell(tuple(below))):
+                if any(self._in_shell(side) for side in self._cells_beside(face, axis)):
                     raise ValueError(
                         "a velocity source on a face bordering the absorbing shell is not "
                         "supported (no reference has a CPML plus a driven face)"
                     )
-            self._add_window(0, self._face(axis, cell), start, samples)
+            self._add_window(0, self._face(axis, face), start, samples)
         else:
             raise ValueError(f"kind must be 'pressure' or 'velocity', got {kind!r}")
 
@@ -1918,14 +1927,19 @@ class CScalarFDTD2D:
         self._windows.append((kind, target, start, samples))
         self._window_added = np.append(self._window_added, self.dtype.type(0.0))
 
-    def _face(self, axis: int, cell: tuple[int, int]) -> int:
-        """The index of the driven face on the lower side of ``cell``, created at rest on first use.
+    def _cells_beside(self, face: tuple[int, int], axis: int) -> list[tuple[int, int]]:
+        return ScalarFDTD2D._cells_beside(self, face, axis)
 
-        The geometry is decided here, once: the flat index of the cell and of the one below it, the
-        wall coefficients of both (zero off the wall ring, read from the same table the walls use),
-        and whether a rigid obstacle closes the face. Mirrors ``ScalarFDTD2D._velocity_face``.
+    def _face(self, axis: int, place: tuple[int, int]) -> int:
+        """The number of the driven face at ``place`` in the velocity grid of ``axis``, created at
+        rest on first use.
+
+        The geometry is decided here, once: the flat indices of the two cells it separates, -1 for
+        the one beyond a wall, their wall coefficients (zero off the wall ring, read from the same
+        table the walls use), and whether a rigid obstacle closes the face. Mirrors
+        ``ScalarFDTD2D._velocity_face``.
         """
-        key = (axis, cell)
+        key = (axis, place)
         existing = self._face_index.get(key)
         if existing is not None:
             return existing
@@ -1933,26 +1947,19 @@ class CScalarFDTD2D:
             # As in ScalarFDTD2D: a new face starts at v = 0, which is only true from rest.
             raise ValueError("a velocity source on a new face must be added before the first step")
 
-        ny = self.grid.ny
-        flat = cell[0] * ny + cell[1]
-        if cell[axis] > 0:
-            below = list(cell)
-            below[axis] -= 1
-            lower = below[0] * ny + below[1]
-            a_lower = self._wall_coefficient(lower)
-            closed = self._rigid is not None and bool(
-                self._rigid[cell] or self._rigid[below[0], below[1]]
-            )
-        else:
-            lower = -1
-            a_lower = 0.0
-            closed = False
+        beside = self._cells_beside(place, axis)
+        flats = [cell[0] * self.grid.ny + cell[1] for cell in beside]
+        flat = flats[0] if beside[0] == place else -1
+        lower = flats[-1] if beside[-1] != place else -1
+        a_cell, a_lower = (self._wall_coefficient(f) if f >= 0 else 0.0 for f in (flat, lower))
+        closed = self._rigid is not None and lower >= 0
+        closed = closed and any(bool(self._rigid[cell]) for cell in beside)
 
         index = len(self._face_cells)
         self._face_index[key] = index
         self._face_cells.append(flat)
         self._face_lowers.append(lower)
-        self._face_a_cells.append(float(self._wall_coefficient(flat)))
+        self._face_a_cells.append(float(a_cell))
         self._face_a_lowers.append(float(a_lower))
         self._face_closed.append(int(closed))
         self._face_value = np.append(self._face_value, self.dtype.type(0.0))
@@ -2019,9 +2026,16 @@ class CScalarFDTD2D:
 
     @property
     def recorded_pressure(self) -> np.ndarray:
-        if not self._recordings:
-            return np.zeros((len(self._receivers), 0))
-        return np.concatenate(self._recordings, axis=1)
+        """Everything the receivers have recorded, as ``(channel, sample)``.
+
+        Raises:
+            ValueError: If they were added at different steps: :meth:`pressure_recording` reads one.
+        """
+        return table_of_chunks(self._recordings, len(self._receivers), self.dtype, "pressure")
+
+    def pressure_recording(self, channel: int) -> np.ndarray:
+        """What one receiver has recorded since it was added."""
+        return channel_of_chunks(self._recordings, len(self._receivers), channel, self.dtype)
 
     def run(self, n_steps: int) -> None:
         if n_steps <= 0:

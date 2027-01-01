@@ -31,7 +31,7 @@ def test_cell_index_clips_to_the_grid_and_snaps_on_a_boundary():
     # and anything past the far wall clips to the last cell rather than one cell outside.
     assert grid.cell_index((0.5, 0.5)) == (50, 50)
     assert grid.cell_index((1.0, 1.0)) == (99, 99)
-    assert grid.cell_index((-1.0, 2.0)) == (0, 99)
+    assert grid.cell_index((-0.005, 1.005)) == (0, 99)
 
 
 def test_max_stable_time_step_is_the_sqrt_two_courant_limit():

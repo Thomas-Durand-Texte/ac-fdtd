@@ -15,6 +15,7 @@ import numpy as np
 
 from .boundaries import FACES
 from .grid import Grid
+from .inputs import check_faces
 from .medium import Medium
 
 __all__ = ["AbsorbingBoundary", "cpml_axis_profiles_3d"]
@@ -36,14 +37,17 @@ class AbsorbingBoundary:
     faces: tuple[tuple[int, int], ...] = FACES
 
     def __post_init__(self) -> None:
-        if self.thickness < 1:
+        check_faces(self.faces, FACES)
+        if not self.thickness >= 1:
             raise ValueError(f"thickness must be at least one cell, got {self.thickness}")
         if not 0.0 < self.target_reflection < 1.0:
             raise ValueError(f"target_reflection must be in (0, 1), got {self.target_reflection}")
-        if self.kappa_max < 1.0:
-            raise ValueError(f"kappa_max must be >= 1, got {self.kappa_max}")
-        if self.alpha_max < 0.0:
-            raise ValueError(f"alpha_max must be non-negative, got {self.alpha_max}")
+        if not 0.0 < self.order < math.inf:
+            raise ValueError(f"order must be finite and positive, got {self.order}")
+        if not 1.0 <= self.kappa_max < math.inf:
+            raise ValueError(f"kappa_max must be finite and >= 1, got {self.kappa_max}")
+        if not 0.0 <= self.alpha_max < math.inf:
+            raise ValueError(f"alpha_max must be finite and not negative, got {self.alpha_max}")
 
     @classmethod
     def open_field(

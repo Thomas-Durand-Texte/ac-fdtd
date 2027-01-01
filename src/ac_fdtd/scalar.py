@@ -27,8 +27,10 @@ from .boundaries import WallAdmittances, wall_update_coefficients
 from .cpml import AbsorbingBoundary, cpml_axis_profiles_3d
 from .cpml2d import refuse_oversized_layer
 from .grid import Grid, max_stable_time_step
+from .inputs import first_step, signal_samples, solid_mask
 from .medium import AIR, Medium
 from .membrane import MembraneDriver, MembraneFaces, MembraneRecord, membrane_force
+from .recordings import channel_of_lists, table_of_lists
 from .scheme import AcousticFDTD
 from .three_level import HeldNode, hold, refuse_after_start, release, source_increments
 
@@ -124,11 +126,7 @@ class ScalarFDTD:
         self._rigid_cells: np.ndarray | None = None
         self._open: list[np.ndarray | None] = [None, None, None]
         if rigid_cells is not None:
-            rigid = np.ascontiguousarray(rigid_cells, dtype=bool)
-            if rigid.shape != grid.shape:
-                raise ValueError(
-                    f"rigid_cells shape {rigid.shape} does not match the grid {grid.shape}"
-                )
+            rigid = solid_mask(rigid_cells, grid.shape)
             self._rigid_cells = rigid
             for axis in _AXES:
                 self._open[axis] = ~(rigid[_lower(axis)] | rigid[_upper(axis)])
@@ -318,6 +316,8 @@ class ScalarFDTD:
         On a face of a membrane it reads the membrane's velocity, along ``+axis``. On any other face
         of a solid, as on a wall of the room, it reads 0, whatever the face absorbs.
         """
+        if axis not in _AXES:
+            raise ValueError(f"a velocity receiver needs axis in (0, 1, 2), got {axis!r}")
         index = self.grid.cell_index(point)
         face = int(np.ravel_multi_index(index, self.grid.velocity_shape(axis)))
         if not (self._reads_shell(index, axis) or (axis, face) in self._membrane_of_face):
@@ -332,9 +332,18 @@ class ScalarFDTD:
 
     @property
     def recorded_velocity(self) -> np.ndarray:
-        if not self._velocity_receivers:
-            return np.zeros((0, 0))
-        return np.array([samples for _, _, _, samples in self._velocity_receivers])
+        """Everything the velocity receivers have recorded, as ``(channel, sample)``.
+
+        Raises:
+            ValueError: If they were added at different steps: :meth:`velocity_recording` reads one.
+        """
+        return table_of_lists(
+            [samples for _, _, _, samples in self._velocity_receivers], "velocity"
+        )
+
+    def velocity_recording(self, channel: int) -> np.ndarray:
+        """What one velocity receiver has recorded since it was added."""
+        return channel_of_lists([samples for _, _, _, samples in self._velocity_receivers], channel)
 
     # -- construction API ------------------------------------------------------------------
     def set_initial_pressure(self, field: np.ndarray) -> None:
@@ -365,7 +374,7 @@ class ScalarFDTD:
 
     def add_volume_source(self, point: tuple[float, float, float], signal: np.ndarray) -> None:
         index = self.grid.cell_index(point)
-        samples = np.array(signal, dtype=self.dtype)
+        samples = signal_samples(signal, self.dtype)
         in_shell = self._cpml and bool(self._shell[index])
         increments = source_increments(samples, self.step_index, in_shell)
         self._sources.append((index, samples, self.step_index, increments))
@@ -377,13 +386,12 @@ class ScalarFDTD:
         start: int = 0,
         kind: str = "pressure",
     ) -> None:
-        if start < 0:
-            raise ValueError(f"start must be non-negative, got {start}")
+        start = first_step(start)
         if kind != "pressure":
             raise ValueError(
                 f"the pressure-only scheme supports kind='pressure' only here, got {kind!r}"
             )
-        samples = np.array(signal, dtype=self.dtype)
+        samples = signal_samples(signal, self.dtype)
         cell = self.grid.cell_index(point)
         in_shell = self._cpml and bool(self._shell[cell])
         self._held.append(HeldNode(cell, start, samples, in_shell, self.dtype.type(0.0)))
@@ -443,9 +451,16 @@ class ScalarFDTD:
 
     @property
     def recorded_pressure(self) -> np.ndarray:
-        if not self._receivers:
-            return np.zeros((0, 0))
-        return np.array([samples for _, samples in self._receivers])
+        """Everything the receivers have recorded, as ``(channel, sample)``.
+
+        Raises:
+            ValueError: If they were added at different steps: :meth:`pressure_recording` reads one.
+        """
+        return table_of_lists([samples for _, samples in self._receivers], "pressure")
+
+    def pressure_recording(self, channel: int) -> np.ndarray:
+        """What one receiver has recorded since it was added."""
+        return channel_of_lists([samples for _, samples in self._receivers], channel)
 
     # -- the kernel ------------------------------------------------------------------------
     def _laplacian(self, p: np.ndarray) -> np.ndarray:
