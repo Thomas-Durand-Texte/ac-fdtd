@@ -1105,6 +1105,20 @@ own, as in ISO 3382: what remains of the C50 error is
 A time whose product with the width of the band is under 16 is refused: the filter alone gives 5 to 6. The shortest time
 is 0.36 s at 63 Hz, 0.18 s at 125 Hz, 0.02 s at 1 kHz.
 
+### The kernels in a browser
+
+The plan was a WebAssembly kernel behind a small C API of its own, with everything around it written again in the page.
+Instead, the whole package runs there under Pyodide (Python for browsers), and `c_backend` loads the same C file compiled to
+WebAssembly beforehand by `python -m ac_fdtd.wasm_build FOLDER`. The library's name carries a fingerprint of the source, so an
+old one is refused. The thread pool is left out there: a page has one thread.
+
+Emscripten is not needed: the kernels call no library function but `memcpy` and the like, so Apple's clang and the
+`wasm-ld` of LLVM or Rust are enough. scipy (14 MB to download) is now imported only by the functions that use it.
+
+Checked in Node with Pyodide 314.0.8 against the native kernels, on planes of 8295 cells over 636 steps with a turned
+box: rigid, absorbing, open walls, and air. The recordings are the same bit for bit in fp32, and within 3e-15 of the peak in
+fp64. A run took 0.01 to 0.06 s there.
+
 ### Next
 
 Membranes in the front end.

@@ -22,7 +22,6 @@ against Sabine that does not mention it is reporting an opinion.
 from __future__ import annotations
 
 import numpy as np
-from scipy import signal as scipy_signal
 
 __all__ = [
     "clarity",
@@ -61,6 +60,8 @@ def octave_band(response: np.ndarray, sample_rate: float, centre: float) -> np.n
     energy decay, and a filter's own group delay would otherwise be indistinguishable from the
     start of the room's.
     """
+    from scipy import signal as scipy_signal  # here only: in a browser it is 14 MB to download
+
     nyquist = 0.5 * sample_rate
     low = centre / np.sqrt(2.0) / nyquist
     high = min(centre * np.sqrt(2.0) / nyquist, 0.999)

@@ -22,7 +22,6 @@ from __future__ import annotations
 import ctypes
 import os
 import re
-import resource
 import subprocess
 import sys
 import tomllib
@@ -146,6 +145,8 @@ def process_bytes() -> int:
             return pages * os.sysconf("SC_PAGE_SIZE")
     except (OSError, AttributeError, ValueError):
         pass
+    import resource  # not in a browser, which has no use for it
+
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # bytes on macOS, else kB
     return peak if sys.platform == "darwin" else peak * 1024
 

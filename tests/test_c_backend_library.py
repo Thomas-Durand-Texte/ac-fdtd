@@ -147,8 +147,8 @@ def elsewhere(tmp_path, monkeypatch):
     package = tmp_path / "c"
     package.mkdir()
     source = package / "acfdtd.c"
-    source.write_bytes(c_backend._SOURCE.read_bytes())
-    monkeypatch.setattr(c_backend, "_SOURCE", source)
+    source.write_bytes(c_backend.SOURCE.read_bytes())
+    monkeypatch.setattr(c_backend, "SOURCE", source)
     monkeypatch.setattr(c_backend, "_CACHE", tmp_path / "cache")
     monkeypatch.setattr(c_backend, "_libraries", {})
     return package
@@ -191,7 +191,7 @@ def test_the_message_of_the_compiler_is_shown(elsewhere):
 def test_processes_that_build_at_the_same_time(elsewhere):
     code = (
         "import pathlib, sys; from ac_fdtd import c_backend as c\n"
-        "c._SOURCE = pathlib.Path(sys.argv[1]); print(c.build_report()['threads'])"
+        "c.SOURCE = pathlib.Path(sys.argv[1]); print(c.build_report()['threads'])"
     )
     command = [sys.executable, "-c", code, str(elsewhere / "acfdtd.c")]
     running = [subprocess.Popen(command, stdout=subprocess.PIPE) for _ in range(6)]

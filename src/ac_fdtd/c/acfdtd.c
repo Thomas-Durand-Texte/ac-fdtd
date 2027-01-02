@@ -40,11 +40,14 @@
 #include <sys/sysctl.h>
 #endif
 
-#include <pthread.h>
-#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+/* In a browser (wasm_build.py) there is one thread, and no system to ask for another. */
+#ifndef __wasm__
+#include <pthread.h>
+#include <stdatomic.h>
 #include <unistd.h>
+#endif
 
 #ifndef REAL
 #define REAL double
@@ -909,6 +912,9 @@ static void open_planes(const acfdtd_scalar *s, int32_t start, int32_t end) {
  * over, so adding a kernel does not mean adding a thread pool or a case to a switch. */
 typedef void (*sweep_function)(const void *state, int32_t i_start, int32_t i_end);
 
+#ifdef __wasm__
+static const int n_threads = 1;
+#else
 /* A thread that has nothing to do looks for work this many times before it sleeps (some tens of
  * microseconds). Waking a sleeping thread costs more than a whole step of a small grid, and the next
  * sweep is nearly always asked for within a few microseconds. Past that it sleeps, so an idle pool
@@ -947,6 +953,7 @@ static const void *shared_state = NULL;
 static sweep_function shared_sweep = NULL; /* NULL: the helper ends */
 static int32_t shared_extent = 0;
 static int shared_team = 1; /* threads on this sweep, the calling one included */
+#endif
 
 static void velocity_sweep(const void *state, int32_t start, int32_t end) {
     update_velocity((const acfdtd *)state, start, end);
@@ -1003,6 +1010,21 @@ static void run_chunk(const void *state, sweep_function sweep, int32_t extent, i
     if (start < end) sweep(state, start, end);
 }
 
+#ifdef __wasm__
+static void begin_run(void) {}
+static void end_run(void) {}
+
+int acfdtd_set_threads(int requested) {
+    (void)requested;
+    return n_threads;
+}
+
+int acfdtd_thread_count(void) { return n_threads; }
+
+static void dispatch_team(const void *state, sweep_function sweep, int32_t extent, int team) {
+    run_chunk(state, sweep, extent, 0, team);
+}
+#else
 /* Both waits below follow one rule, which is what makes them safe: the side that waits says it is
  * asleep and then looks once more, the side that wakes changes the value and then looks whether the
  * other sleeps. These are sequentially consistent, so at least one of them sees the other. */
@@ -1169,6 +1191,7 @@ static void dispatch_team(const void *state, sweep_function sweep, int32_t exten
     run_chunk(state, sweep, extent, 0, team);
     if (team > 1) wait_for_helpers();
 }
+#endif
 
 static void dispatch(const void *state, sweep_function sweep, int32_t extent) {
     dispatch_team(state, sweep, extent, n_threads);

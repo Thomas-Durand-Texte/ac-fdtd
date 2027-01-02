@@ -28,6 +28,7 @@ import math
 import os
 import platform
 import subprocess
+import sys
 import sysconfig
 import tempfile
 from collections.abc import Callable
@@ -65,7 +66,7 @@ __all__ = [
     "is_available",
 ]
 
-_SOURCE = Path(__file__).resolve().parent / "c" / "acfdtd.c"
+SOURCE = Path(__file__).resolve().parent / "c" / "acfdtd.c"
 _CACHE = Path("~/.cache/ac-fdtd/lib")
 _MAX_RELAXATION = 4
 # The 0/1 masks of the solids: one byte per face or cell whatever the field's precision. A mask per
@@ -73,6 +74,19 @@ _MAX_RELAXATION = 4
 _MASK_POINTER = ctypes.POINTER(ctypes.c_uint8)
 
 _BASE_FLAGS = ["-O3", "-fno-fast-math", "-ffp-contract=off", "-shared", "-fPIC", "-pthread"]
+
+#: How :mod:`ac_fdtd.wasm_build` compiles the same source for a browser. There is no C library to
+#: compile against, hence freestanding.
+WASM_FLAGS = [
+    "--target=wasm32-unknown-emscripten",
+    "-msimd128",
+    "-O3",
+    "-fno-fast-math",
+    "-ffp-contract=off",
+    "-fPIC",
+    "-fvisibility=default",
+    "-ffreestanding",
+]
 
 _libraries: dict[str, ctypes.CDLL] = {}
 
@@ -101,9 +115,16 @@ def _library_name(dtype: np.dtype) -> tuple[str, str]:
     """
     machine = f"{platform.system()}-{platform.machine()}".lower()
     kind = f"acfdtd_{'f64' if dtype == np.float64 else 'f32'}-{machine}-"
-    made_from = [_SOURCE.read_bytes(), " ".join([*_compiler(), *_BASE_FLAGS]).encode()]
+    made_from = [SOURCE.read_bytes(), " ".join([*_compiler(), *_BASE_FLAGS]).encode()]
     suffix = sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"
     return kind, hashlib.sha256(b"\0".join(made_from)).hexdigest()[:12] + suffix
+
+
+def wasm_library_name(dtype: np.dtype) -> str:
+    """The file name of a library for a browser, with the same kind of fingerprint."""
+    made_from = [SOURCE.read_bytes(), " ".join(WASM_FLAGS).encode()]
+    fingerprint = hashlib.sha256(b"\0".join(made_from)).hexdigest()[:12]
+    return f"acfdtd_{'f64' if _real(dtype) == np.float64 else 'f32'}-wasm32-{fingerprint}.so"
 
 
 def _compile(target: Path, dtype: np.dtype) -> None:
@@ -112,7 +133,7 @@ def _compile(target: Path, dtype: np.dtype) -> None:
     real = "double" if dtype == np.float64 else "float"
     handle, name = tempfile.mkstemp(dir=target.parent, prefix=".acfdtd-", suffix=target.suffix)
     os.close(handle)
-    command = [*_compiler(), *_BASE_FLAGS, f"-DREAL={real}", str(_SOURCE), "-o", name, "-lm"]
+    command = [*_compiler(), *_BASE_FLAGS, f"-DREAL={real}", str(SOURCE), "-o", name, "-lm"]
     try:
         subprocess.run(command, check=True, capture_output=True, text=True)
         os.replace(name, target)
@@ -127,8 +148,13 @@ def build(dtype: np.dtype = np.float64, force: bool = False) -> Path:
     ``RuntimeError``, with what the compiler said.
     """
     dtype = _real(dtype)
+    if sys.platform == "emscripten":  # a browser: made beforehand, or not at all
+        made = SOURCE.with_name(wasm_library_name(dtype))
+        if not made.exists():
+            raise RuntimeError(f"{made.name} is not there: see ac_fdtd.wasm_build")
+        return made
     kind, fingerprint = _library_name(dtype)
-    folders = [_SOURCE.parent, _CACHE.expanduser()]
+    folders = [SOURCE.parent, _CACHE.expanduser()]
     if not force:
         for folder in folders:
             if (folder / (kind + fingerprint)).exists():
@@ -141,22 +167,22 @@ def build(dtype: np.dtype = np.float64, force: bool = False) -> Path:
             folder.mkdir(parents=True, exist_ok=True)
             _compile(target, dtype)
         except subprocess.CalledProcessError as error:
-            raise RuntimeError(f"could not compile {_SOURCE}:\n{error.stderr}") from error
+            raise RuntimeError(f"could not compile {SOURCE}:\n{error.stderr}") from error
         except OSError as error:  # a folder that cannot be written, or no compiler at all
             problems.append(str(error))
             continue
-        if folder == _SOURCE.parent:  # the cache may serve several versions of the package
+        if folder == SOURCE.parent:  # the cache may serve several versions of the package
             for old in [*folder.glob(f"{kind}*"), _legacy_library(dtype)]:
                 if old != target:
                     old.unlink(missing_ok=True)
         return target
-    raise RuntimeError(f"could not compile {_SOURCE}: {'; '.join(problems)}")
+    raise RuntimeError(f"could not compile {SOURCE}: {'; '.join(problems)}")
 
 
 def _legacy_library(dtype: np.dtype) -> Path:
     """The name a library had before it said what it is made from."""
     suffix = sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"
-    return _SOURCE.with_name(f"acfdtd_{'f64' if dtype == np.float64 else 'f32'}{suffix}")
+    return SOURCE.with_name(f"acfdtd_{'f64' if dtype == np.float64 else 'f32'}{suffix}")
 
 
 def _library(dtype: np.dtype) -> ctypes.CDLL:

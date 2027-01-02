@@ -13,8 +13,6 @@ from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
-from scipy import signal as scipy_signal
-from scipy.io import wavfile
 
 __all__ = ["resample", "write_wav"]
 
@@ -26,6 +24,8 @@ _MAX_DENOMINATOR = 1000
 
 def resample(signal: np.ndarray, source_rate: float, target_rate: float) -> np.ndarray:
     """Resample along the last axis, from the grid's rate to an audio one."""
+    from scipy import signal as scipy_signal  # here only, as in metrics.py
+
     if source_rate <= 0.0 or target_rate <= 0.0:
         raise ValueError(f"sample rates must be positive, got {source_rate} and {target_rate}")
     ratio = Fraction(target_rate / source_rate).limit_denominator(_MAX_DENOMINATOR)
@@ -53,6 +53,8 @@ def write_wav(
         sample_rate: Rate the signal is at now — ``1 / dt`` for a raw solver recording.
         target_rate: Rate to resample to, or ``None`` to write at the grid's own rate.
     """
+    from scipy.io import wavfile
+
     signal = np.atleast_2d(np.asarray(signal, dtype=float))
     if target_rate is not None:
         signal = resample(signal, sample_rate, target_rate)

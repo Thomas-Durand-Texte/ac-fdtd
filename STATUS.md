@@ -4,7 +4,7 @@ The stable state file: where the project is, what is known to work, what is not 
 and what to do next. [`PROGRESS.md`](PROGRESS.md) is the append-only log of what was measured
 and when; this file is the current picture and gets rewritten.
 
-**Last updated:** after the room parameters in octave bands. 1160 tests pass, 18 are skipped, `ruff` clean.
+**Last updated:** after the kernels for a browser. 1164 tests pass, 18 are skipped, `ruff` clean.
 
 ---
 
@@ -25,6 +25,7 @@ and when; this file is the current picture and gets rewritten.
 | Analysis | Schroeder decay, TR20/TR30, EDT, C50, each in one octave band if asked (`centre=`), octave bands, Sabine/Eyring, Schroeder frequency |
 | Export | Polyphase resampling and 32-bit float wav |
 | Backends | NumPy (fp64), PyTorch (CPU/MPS/CUDA, fp32/fp64), C (pthreads, fp32/fp64); 2D has NumPy + a C kernel (`CAcousticFDTD2D`), no Torch yet |
+| In a browser | The whole package under Pyodide, one thread: `python -m ac_fdtd.wasm_build FOLDER` makes the kernels beforehand, with clang and `wasm-ld`, no Emscripten. scipy is only needed for resampling and octave bands. Same results as on a Mac: fp32 bit for bit in 2D, fp64 to round-off |
 | Variant | Pressure-only ("scalar", three-level) scheme: NumPy references **`ScalarFDTD2D`** / **`ScalarFDTD`** (3D) and a compiled **`CScalarFDTD2D`** — rigid + locally-reacting walls + rigid obstacles + volume sources + pressure & (reconstructed) velocity receivers, **bit-identical** to the p–v schemes, in **two cell arrays not 1+d** (measured −51% RAM in 3D, −33% in 2D). The C kernels are `CScalarFDTD2D` and `CScalarFDTD` |
 | Open boundary | Both scalar schemes take a **CFS-CPML** (`AbsorbingBoundary` / `AbsorbingBoundary2D`) on any subset of walls: a true PML, measured −45 dB+ absorbing a pulse into the corners (all angles), far past the sponge layer and the locally-reacting wall (which saturates near −13 dB obliquely). Velocity + the memory fields live only in the boundary shell, so a closed room is still two arrays. A shallow tuned skin (`partial_skin`) is the same mechanism as an angle-robust partial absorber. Solid cells inside the shell are rigid, so a baffle can cross it (an `obstacle_admittance` does not act there). The layer must leave a cell inside along each axis that has one: a duct may be narrower than the layers at its ends are deep |
 
