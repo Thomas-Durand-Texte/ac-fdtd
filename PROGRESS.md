@@ -1092,6 +1092,19 @@ wall. 700 random scenes with sources on the far walls agree between the kernels 
 
 The 45 findings of the review of 2027-01-01 are done.
 
+### Room parameters in an octave band
+
+`clarity`, `early_decay_time` and `reverberation_time` take `centre=`, the octave band to read, and then the whole
+response. Given a response already filtered by `octave_band`, they were wrong in the low bands: the filter rings on both
+sides of the direct sound, whose arrival was then found too early, and carries energy from one side of the 50 ms to the
+other. On decaying noise of 0.15 to 1.2 s, C50 came out 2 to 6 dB too low at 63 Hz and 1 to 3 dB at 125 Hz; at 0.3 s and
+63 Hz, EDT 1.6 times too long. The arrival is now that of the whole response, and C50 filters its two parts each on its
+own, as in ISO 3382: what remains of the C50 error is
+1.5 dB at 0.15 s and under 1 dB for longer decays, where one noise scatters by 1 to 4 dB.
+
+A time whose product with the width of the band is under 16 is refused: the filter alone gives 5 to 6. The shortest time
+is 0.36 s at 63 Hz, 0.18 s at 125 Hz, 0.02 s at 1 kHz.
+
 ### Next
 
 Membranes in the front end.

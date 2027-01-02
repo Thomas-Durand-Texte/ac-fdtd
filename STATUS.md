@@ -4,7 +4,7 @@ The stable state file: where the project is, what is known to work, what is not 
 and what to do next. [`PROGRESS.md`](PROGRESS.md) is the append-only log of what was measured
 and when; this file is the current picture and gets rewritten.
 
-**Last updated:** after the whole review was corrected. 1153 tests pass, 18 are skipped, `ruff` clean.
+**Last updated:** after the room parameters in octave bands. 1160 tests pass, 18 are skipped, `ruff` clean.
 
 ---
 
@@ -22,7 +22,7 @@ and when; this file is the current picture and gets rewritten.
 | Membrane | A rigid piston through a wall of either 3D scheme (p–v, pressure-only), NumPy, C or (p–v only) Torch, prescribed or coupled to a driver model (`add_membrane`); the driver must be built with `dt=solver.dt`. Validated (M9, `scripts/validate_membranes.py`): at 5 mm, 0.7 % of Rayleigh's integral, and `fc` and `Qtc` in a closed box within 1.5 % of Thiele-Small; no energy gained over 2 s |
 | Sources | Band-limited impulse, Gaussian pulse, soft volume source, deconvolution; prescribed (hard) pressure/velocity sources with a time window (`add_prescribed_source`, reference backend) |
 | Receivers | Pressure probes on all backends; velocity probes on the reference |
-| Analysis | Schroeder decay, TR20/TR30, EDT, C50, octave bands, Sabine/Eyring, Schroeder frequency |
+| Analysis | Schroeder decay, TR20/TR30, EDT, C50, each in one octave band if asked (`centre=`), octave bands, Sabine/Eyring, Schroeder frequency |
 | Export | Polyphase resampling and 32-bit float wav |
 | Backends | NumPy (fp64), PyTorch (CPU/MPS/CUDA, fp32/fp64), C (pthreads, fp32/fp64); 2D has NumPy + a C kernel (`CAcousticFDTD2D`), no Torch yet |
 | Variant | Pressure-only ("scalar", three-level) scheme: NumPy references **`ScalarFDTD2D`** / **`ScalarFDTD`** (3D) and a compiled **`CScalarFDTD2D`** — rigid + locally-reacting walls + rigid obstacles + volume sources + pressure & (reconstructed) velocity receivers, **bit-identical** to the p–v schemes, in **two cell arrays not 1+d** (measured −51% RAM in 3D, −33% in 2D). The C kernels are `CScalarFDTD2D` and `CScalarFDTD` |

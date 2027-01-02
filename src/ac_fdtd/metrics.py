@@ -46,6 +46,13 @@ _MARGIN_DB = 10.0
 #: The direct sound arrives when the response first comes this close to its peak, in dB (ISO 3382).
 _ONSET_DB = -20.0
 
+#: The shortest decay an octave filter can follow, as the time times the width of the band, as in
+#: ISO 3382. The filter alone gives 5 to 6.
+_LEAST_TIME_BANDWIDTH = 16.0
+
+#: How long the octave filter rings, in periods of the centre of its band: 60 dB takes it about 9.
+_RINGING_PERIODS = 10.0
+
 
 def octave_band(response: np.ndarray, sample_rate: float, centre: float) -> np.ndarray:
     """Filter to one octave band, zero-phase.
@@ -87,10 +94,48 @@ def _one_response(response: np.ndarray) -> np.ndarray:
     return response
 
 
-def _from_direct_sound(response: np.ndarray) -> np.ndarray:
-    """The response without the time the sound takes to arrive."""
+def _arrival(response: np.ndarray) -> int:
+    """The sample at which the direct sound arrives."""
     level = np.abs(response)
-    return response[int(np.argmax(level >= 10.0 ** (_ONSET_DB / 20.0) * level.max())) :]
+    return int(np.argmax(level >= 10.0 ** (_ONSET_DB / 20.0) * level.max()))
+
+
+def _with_silence(
+    response: np.ndarray, sample_rate: float, centre: float
+) -> tuple[np.ndarray, int]:
+    """The response after as much silence as the octave filter rings, and how many samples that is.
+
+    Without it the filter would continue the response to negative times, by a mirror image.
+    """
+    lead = int(np.ceil(_RINGING_PERIODS / centre * sample_rate))
+    return np.pad(response, (lead, 0)), lead
+
+
+def _decay_from_arrival(
+    response: np.ndarray, sample_rate: float, centre: float | None
+) -> np.ndarray:
+    """The response from its direct sound on, filtered to the octave band if there is one.
+
+    The arrival is that of the whole response: in the filtered one, the filter rings before it.
+    """
+    arrival = _arrival(response)
+    if centre is None:
+        return response[arrival:]
+    padded, lead = _with_silence(response, sample_rate, centre)
+    return octave_band(padded, sample_rate, centre)[lead + arrival :]
+
+
+def _refuse_ringing(time: float, centre: float | None) -> float:
+    """``time``, unless the decay is that of the octave filter more than that of the room."""
+    if centre is None:
+        return time
+    shortest = _LEAST_TIME_BANDWIDTH * np.sqrt(2.0) / centre
+    if time < shortest:
+        raise ValueError(
+            f"the decay is too short for this band: the octave filter rings too, and at "
+            f"{centre:g} Hz no time under {shortest:.2g} s can be read"
+        )
+    return time
 
 
 def _decay_slope(response: np.ndarray, sample_rate: float, upper: float, lower: float) -> float:
@@ -121,7 +166,11 @@ def _decay_slope(response: np.ndarray, sample_rate: float, upper: float, lower: 
 
 
 def reverberation_time(
-    response: np.ndarray, sample_rate: float, evaluation_range: float = 20.0
+    response: np.ndarray,
+    sample_rate: float,
+    evaluation_range: float = 20.0,
+    *,
+    centre: float | None = None,
 ) -> float:
     """TR20 or TR30, extrapolated to 60 dB, in seconds.
 
@@ -133,30 +182,58 @@ def reverberation_time(
     the direct sound and the early reflections, which are not the reverberant decay and would
     bias the slope if included. (ISO 3382 writes these T20 and T30; TR is the same quantity.)
 
+    ``centre`` asks for the time in the octave band around that frequency, in hertz. Give the whole
+    response then, not one already filtered.
+
     Raises:
-        ValueError: If the response is too short for the range.
+        ValueError: If the response is too short for the range, or the decay for the band.
     """
-    return _decay_slope(_one_response(response), sample_rate, -5.0, -5.0 - evaluation_range)
+    decay = _decay_from_arrival(_one_response(response), sample_rate, centre)
+    time = _decay_slope(decay, sample_rate, -5.0, -5.0 - evaluation_range)
+    return _refuse_ringing(time, centre)
 
 
-def early_decay_time(response: np.ndarray, sample_rate: float) -> float:
+def early_decay_time(
+    response: np.ndarray, sample_rate: float, *, centre: float | None = None
+) -> float:
     """EDT: the first 10 dB, extrapolated to 60. Closer to what a listener hears than TR30.
 
-    Counted from the arrival of the direct sound.
+    Counted from the arrival of the direct sound. ``centre`` is that of :func:`reverberation_time`.
+    It matters more here: the arrival cannot be found in a filtered response, where the filter
+    rings before it, and a short decay comes out too long.
     """
-    return _decay_slope(_from_direct_sound(_one_response(response)), sample_rate, 0.0, -10.0)
+    decay = _decay_from_arrival(_one_response(response), sample_rate, centre)
+    return _refuse_ringing(_decay_slope(decay, sample_rate, 0.0, -10.0), centre)
 
 
-def clarity(response: np.ndarray, sample_rate: float, split: float = 0.05) -> float:
+def clarity(
+    response: np.ndarray,
+    sample_rate: float,
+    split: float = 0.05,
+    *,
+    centre: float | None = None,
+) -> float:
     """C50 (or C80 with ``split=0.08``): early-to-late energy ratio, in dB.
 
-    ``split`` is counted from the arrival of the direct sound.
+    ``split`` is counted from the arrival of the direct sound. ``centre`` is that of
+    :func:`reverberation_time`: the two parts are filtered each on its own (ISO 3382), since a
+    filter before the split would carry energy from one to the other. Infinite if nothing is late.
     """
-    energy = _from_direct_sound(_one_response(response)) ** 2
-    boundary = int(round(split * sample_rate))
-    if boundary >= energy.size:
+    response = _one_response(response)
+    boundary = _arrival(response) + int(round(split * sample_rate))
+    if boundary >= response.size:
         raise ValueError(f"the response ends before {split:g} s after the direct sound")
-    return 10.0 * np.log10(float(np.sum(energy[:boundary])) / float(np.sum(energy[boundary:])))
+    parts = response[:boundary], response[boundary:]
+    if centre is not None:
+        parts = tuple(_ringing_out(part, sample_rate, centre) for part in parts)
+    early, late = (float(np.sum(part**2)) for part in parts)
+    return float(10.0 * np.log10(early / late)) if late else np.inf
+
+
+def _ringing_out(part: np.ndarray, sample_rate: float, centre: float) -> np.ndarray:
+    """A part of a response in an octave band, with all that the filter rings on both sides."""
+    padded, lead = _with_silence(part, sample_rate, centre)
+    return octave_band(np.pad(padded, (0, lead)), sample_rate, centre)
 
 
 def air_absorption_coefficient(attenuation_db_per_metre: float) -> float:

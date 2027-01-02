@@ -238,6 +238,42 @@ def test_early_parameters_count_from_the_direct_sound(delay):
     assert clarity(far, SAMPLE_RATE) == pytest.approx(clarity(here, SAMPLE_RATE), abs=1e-9)
 
 
+@pytest.mark.parametrize("centre", [63.0, 125.0, 1000.0])
+def test_clarity_in_a_band_keeps_its_two_parts_apart(centre):
+    """A direct sound and one echo: their ratio is the same in every band."""
+    response = np.zeros(round(0.5 * SAMPLE_RATE))
+    response[round(0.01 * SAMPLE_RATE)] = 1.0
+    response[round(0.07 * SAMPLE_RATE)] = 0.25
+    measured = clarity(response, SAMPLE_RATE, centre=centre)
+    assert measured == pytest.approx(20.0 * np.log10(4.0), abs=0.01)
+
+
+def _ringing(frequency: float, reverberation: float) -> np.ndarray:
+    """A mode that the direct sound starts after 10 ms."""
+    decay = _exponential(reverberation, 1.5 * reverberation)
+    instants = np.arange(decay.size) / SAMPLE_RATE
+    wave = np.cos(2.0 * np.pi * frequency * instants)
+    return np.concatenate([np.zeros(round(0.01 * SAMPLE_RATE)), decay * wave])
+
+
+@pytest.mark.parametrize("centre", [63.0, 125.0, 1000.0])
+def test_times_in_a_band(centre):
+    expected = 30.0 / centre + 0.1
+    response = _ringing(centre, expected)
+    early = early_decay_time(response, SAMPLE_RATE, centre=centre)
+    assert early == pytest.approx(expected, rel=0.01)
+    for evaluation_range in (20.0, 30.0):
+        late = reverberation_time(response, SAMPLE_RATE, evaluation_range, centre=centre)
+        assert late == pytest.approx(expected, rel=0.01)
+
+
+def test_a_decay_shorter_than_that_of_the_filter_is_refused():
+    response = _ringing(63.0, 0.15)
+    for measure in (reverberation_time, early_decay_time):
+        with pytest.raises(ValueError, match="octave filter rings"):
+            measure(response, SAMPLE_RATE, centre=63.0)
+
+
 def test_one_response_at_a_time():
     for measure in (reverberation_time, early_decay_time, clarity):
         with pytest.raises(ValueError, match="one response at a time"):

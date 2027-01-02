@@ -26,7 +26,8 @@ of a reverberant field.*
 - **Air.** The full ISO 9613-1 attenuation — classical losses plus oxygen and nitrogen
   relaxation — as a property of the medium, parameterised by temperature, humidity and pressure.
 - **Output.** Band-limited excitation, deconvolution, receivers, wav export at 48 kHz, and the
-  usual room-acoustics parameters: Schroeder decay, TR20/TR30, EDT, C50.
+  usual room-acoustics parameters: Schroeder decay, TR20/TR30, EDT, C50, over the whole
+  response or in an octave band.
 - **Two dimensions.** A 2D peer of the scheme with the same walls, layer, air and energy
   identity, for plane problems and quick studies.
 - **Speed.** Three interchangeable backends — NumPy (reference), PyTorch (CPU/MPS/CUDA), and a
